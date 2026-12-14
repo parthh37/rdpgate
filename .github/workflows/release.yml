@@ -184,8 +184,84 @@ jobs:
           name: macos
           path: out/*
 
+  android:
+    needs: prepare
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: 8.11.1
+          # A release builds from a clean slate.
+          cache-disabled: true
+      - name: Set version
+        run: |
+          scripts/bump-version.sh "$VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+      # Build first, without the key, like the update manifest below: this runs
+      # every Rust build script and Gradle plugin, and none of them should see
+      # the signing key. The signing step then only re-packages.
+      - name: Build
+        run: |
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o android/app/src/main/jniLibs build --release -p rdpgate-android
+          gradle -p android assembleRelease
+      # Without the keystore secret, ship no APK rather than one signed with a
+      # throwaway key: Android won't install an update signed with a different
+      # key over it, so every user would have to uninstall first.
+      - name: Sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          RDPGATE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          RDPGATE_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          RDPGATE_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set: this release has no Android app"
+            exit 0
+          fi
+          export RDPGATE_ANDROID_KEYSTORE="$RUNNER_TEMP/rdpgate-release.jks"
+          trap 'rm -f "$RDPGATE_ANDROID_KEYSTORE"' EXIT
+          (umask 077 && printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RDPGATE_ANDROID_KEYSTORE")
+          gradle -p android assembleRelease
+
+          dir=android/app/build/outputs/apk/release
+          apks=$(find "$dir" -maxdepth 1 -name '*.apk' ! -name '*-unsigned.apk')
+          if [ "$(echo "$apks" | grep -c .)" != 1 ]; then
+            echo "::error::expected one signed APK in $dir, found: $(ls "$dir")"; exit 1
+          fi
+          # Refuse to publish an APK that isn't signed with the release key.
+          apksigner="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)"
+          certs=$("$apksigner" verify --print-certs "$apks")
+          echo "$certs"
+          if grep -q "CN=Android Debug" <<<"$certs"; then
+            echo "::error::the APK is signed with the debug key"; exit 1
+          fi
+          mkdir -p out
+          cp "$apks" "out/RDP-Gate-$VERSION-Android.apk"
+          # Under a fixed name too, for the website's link.
+          cp "$apks" out/RDP-Gate-Android.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: out/*
+          if-no-files-found: ignore
+
   publish:
-    needs: [prepare, windows, macos]
+    needs: [prepare, windows, macos, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -242,6 +318,12 @@ jobs:
           for f in "RDP-Gate-Server-Setup-$v.exe" "RDP-Gate-Client-Setup-$v.exe" "RDP-Gate-$v-macOS.dmg" "RDP-Gate-$v-Windows-Client.zip" "RDP-Gate-$v-Windows-Server.zip" "RDP-Gate-$v-macOS.zip" RDP-Gate-Server-Setup.exe RDP-Gate-Client-Setup.exe RDP-Gate-macOS.dmg; do
             [ -f "assets/$f" ] || { echo "::error::missing $f"; exit 1; }
           done
+          # The Android app is optional: the android job ships no APK without
+          # its signing key (the website's Android link then finds nothing).
+          android=false; fixed_apk=""
+          if [ -f "assets/RDP-Gate-$v-Android.apk" ] && [ -f assets/RDP-Gate-Android.apk ]; then
+            android=true; fixed_apk=", \`RDP-Gate-Android.apk\`"
+          fi
           dl="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
           {
             echo "## Downloads"
@@ -255,9 +337,14 @@ jobs:
             echo "### Connect from a Mac"
             echo "**[⬇ RDP-Gate-$v-macOS.dmg]($dl/RDP-Gate-$v-macOS.dmg)**: drag RDP Gate to Applications."
             echo
+            if [ "$android" = true ]; then
+              echo "### Connect from an Android phone or tablet"
+              echo "**[⬇ RDP-Gate-$v-Android.apk]($dl/RDP-Gate-$v-Android.apk)**: allow your browser to install apps when Android asks. Remote Desktop itself runs in Microsoft's free [Windows App](https://play.google.com/store/apps/details?id=com.microsoft.rdc.androidx) from Google Play. The Android app doesn't update itself yet: install new versions from here."
+              echo
+            fi
             echo "---"
             echo
-            echo "Portable zips without an installer: \`RDP-Gate-$v-Windows-Client.zip\`, \`RDP-Gate-$v-Windows-Server.zip\`, \`RDP-Gate-$v-macOS.zip\`. \`RDP-Gate-Client-Setup.exe\`, \`RDP-Gate-Server-Setup.exe\` and \`RDP-Gate-macOS.dmg\` are the same installers without the version in the name, for links that always get the latest. The other files are what the built-in updater downloads. Check any download against \`SHA256SUMS.txt\`."
+            echo "Portable zips without an installer: \`RDP-Gate-$v-Windows-Client.zip\`, \`RDP-Gate-$v-Windows-Server.zip\`, \`RDP-Gate-$v-macOS.zip\`. \`RDP-Gate-Client-Setup.exe\`, \`RDP-Gate-Server-Setup.exe\`$fixed_apk and \`RDP-Gate-macOS.dmg\` are the same installers without the version in the name, for links that always get the latest. The other files are what the built-in updater downloads. Check any download against \`SHA256SUMS.txt\`."
             echo
           } > notes.md
           cat notes.md

@@ -1,0 +1,9 @@
+build/
+.gradle/
+.kotlin/
+.idea/
+*.iml
+local.properties
+captures/
+# Built by cargo-ndk from crates/rdpgate-android; never committed.
+app/src/main/jniLibs/
