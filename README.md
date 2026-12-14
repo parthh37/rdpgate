@@ -3,7 +3,7 @@
 <h1 align="center">RDP Gate</h1>
 
 <p align="center"><b>Windows Remote Desktop that stays closed to the internet until you sign in.</b><br>
-One agent on the Windows PC. A small app on your Mac or PC. No static IP, no DNS name, no VPN.</p>
+One agent on the Windows PC. A small app on your Mac, PC or Android phone. No static IP, no DNS name, no VPN.</p>
 
 <p align="center">
 <a href="https://github.com/parthh37/rdpgate/actions/workflows/ci.yml"><img src="https://github.com/parthh37/rdpgate/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -76,11 +76,12 @@ What an attacker on the internet has to get past, from the outside in:
 - **Not code-signed by Apple/Microsoft yet.** On macOS, right-click the app and choose **Open** the first time. On Windows, at the SmartScreen prompt choose **More info**, then **Run anyway**. Verify downloads with `SHA256SUMS.txt`. (Updates are signed with RDP Gate's own release key regardless.)
 - **Nothing is unbreakable.** RDP Gate removes the internet-facing attack surface. It can't protect a Windows PC that's already compromised, or a stolen laptop together with your passphrase and phone.
 - **Windows Home** can't host Remote Desktop.
+- **Android.** The Android app has no **Keep me signed in** yet and doesn't update itself: install new APKs from [Releases](https://github.com/parthh37/rdpgate/releases) (your settings and key are kept). On mobile data, the IPv4 address is usually carrier-grade NAT, which RDP Gate refuses because it stands for many people; it works over IPv6 when both your carrier and your home connection have it, or over Wi-Fi.
 - **Sleep.** A sleeping PC can't answer, and nothing on the internet can wake it. Setup turns off sleep on mains power for desktops (not laptops), and the service keeps the PC awake from sign-in until access closes. Choosing Sleep, closing a laptop lid or a flat battery still put it to sleep.
 
 ## Setup
 
-You need: a Windows 10/11 **Pro, Enterprise or Education** PC, or Windows Server; admin access to your router; a GitHub account for the beacon (ideally one used only for this, see step 1); and on a Mac, Microsoft's free **[Windows App](https://apps.apple.com/app/windows-app/id1295203466)**.
+You need: a Windows 10/11 **Pro, Enterprise or Education** PC, or Windows Server; admin access to your router; a GitHub account for the beacon (ideally one used only for this, see step 1); and on a Mac or Android device, Microsoft's free **Windows App** ([Mac App Store](https://apps.apple.com/app/windows-app/id1295203466), [Google Play](https://play.google.com/store/apps/details?id=com.microsoft.rdc.androidx)).
 
 ### 1. Install the server
 
@@ -135,15 +136,23 @@ It's step 2 of **Finish setting up** in RDP Gate Server, right after Setup. To d
 
 - **Mac:** open **`RDP-Gate-<version>-macOS.dmg`** and drag **RDP Gate** to Applications. The first time, right-click it and choose **Open** (the build isn't notarized yet).
 - **Windows:** run **`RDP-Gate-Client-Setup-<version>.exe`**. It installs just for you, with no administrator rights needed, and adds a Start menu entry.
+- **Android:** see [Android](#android) below.
 
 Enter a name for this computer and a passphrase. The app then shows this computer's key (`rdpgate-ed25519:…`) with a **Copy** button. On the server, open **RDP Gate Server** from the Start menu → **Computers**, paste it under **Add a computer** and choose **Add computer**.
 
 The window shows the device fingerprint (check it matches the app) and a **server card** (`rdpgate-card:…`) with **Copy server card**. Paste the card into the app. The card pins the server's identity key and holds the beacon key. Keep it private: it reveals where to find your PC, though it can't sign in by itself. (Command line: `rdpgate-server device-add macbook rdpgate-ed25519:…`.)
 
+#### Android
+
+On the phone or tablet, download **`RDP-Gate-<version>-Android.apk`** from [Releases](https://github.com/parthh37/rdpgate/releases) and open it. Android asks to **allow your browser to install apps** the first time: allow it, install, then turn it off again if you like. Also install Microsoft's free **[Windows App](https://play.google.com/store/apps/details?id=com.microsoft.rdc.androidx)** from Google Play: it runs the Remote Desktop session.
+
+Enroll the phone the same way as a computer: name it and choose a passphrase, copy the phone's key (`rdpgate-ed25519:…`) to **RDP Gate Server → Computers** (send it to yourself, or type it on the PC), check the fingerprints match, then paste the server card back into the app. Each phone gets its own key, so you can remove it on its own.
+
 ### 5. Connect
 
 - **App:** passphrase + 6-digit code → **Sign in and open Remote Desktop**. The app finds the server, verifies it, opens the firewall, checks the RDP certificate, and launches Remote Desktop.
 - **Command line:** `rdpgate connect` (and `rdpgate lock` when you're done).
+- **Android:** passphrase + 6-digit code → **Sign in and open Remote Desktop**. The app finds and verifies the server the same way, opens the firewall for the phone's address, checks the RDP certificate and hands the connection to Microsoft's Windows App (**Open Remote Desktop** does it again). If Windows App doesn't pick it up, add the address the app shows as a PC in Windows App by hand (you only do this once if the address stays the same).
 
 To use all your monitors, share drives or change other Remote Desktop options, or to have Remote Desktop remember your Windows password, see [Remote Desktop settings](#remote-desktop-settings-and-your-windows-password).
 
@@ -164,7 +173,7 @@ The server decides whether computers may stay signed in: **RDP Gate Server → C
 
 How it's tied to the computer: the app keeps the unlocked device key and the server's token sealed for your user account on that machine (Windows DPAPI, the macOS Keychain), so a copy of the settings folder is useless elsewhere. Every request also carries a digest of the computer's hardware IDs (the motherboard's UUID, and on Windows also the installation's ID; never the IDs themselves). If that changes, the server forgets the computer and it signs in with passphrase and code again. Every request is still signed with the device key, and the server's identity is still checked first.
 
-**The trade-off:** a remembered computer skips both the passphrase and the 6-digit code. Anyone who can use your account on it can open Remote Desktop's login screen (they still need your Windows password). Stay signed in only on computers you keep locked, and forget a lost one on the server. Remembering is supported in the Mac and Windows apps; on Linux the CLI keeps asking for passphrase and code.
+**The trade-off:** a remembered computer skips both the passphrase and the 6-digit code. Anyone who can use your account on it can open Remote Desktop's login screen (they still need your Windows password). Stay signed in only on computers you keep locked, and forget a lost one on the server. Remembering is supported in the Mac and Windows apps; the Android app and the CLI on Linux keep asking for passphrase and code.
 
 ### Remote Desktop settings and your Windows password
 
@@ -203,6 +212,7 @@ Every program keeps itself up to date, and only ever installs a release signed w
 | Program | Automatic | By hand |
 |---|---|---|
 | Server | Checks daily, installs, then restarts the service on the new version. Signed-in computers keep their access and Remote Desktop stays connected. `"auto_update": false` in config.json turns it off. | RDP Gate Server → Overview → **Check for updates**, or `rdpgate-server update` (`--check` to only look) |
+| Android app | No: install the new `RDP-Gate-<version>-Android.apk` from Releases over the old one. | The same |
 | Desktop app | Checks once a day at launch. Installs and offers **Restart now**. There's a toggle under *This computer and server*. | **Check for updates** at the bottom of every screen, even before setup |
 | `rdpgate` CLI | Once a day, after a successful `connect`. | `rdpgate update`, `rdpgate auto-update on\|off` |
 
@@ -212,7 +222,7 @@ Each release has a manifest (`rdpgate-update.json`) listing every file's SHA-256
 
 *Actions → Release → Run workflow*, then pick `patch`, `minor` or `major`. The workflow:
 1. works out the next version;
-2. builds and tests on Windows and macOS, compiling the Setup installers and the disk image;
+2. builds and tests on Windows and macOS, compiling the Setup installers and the disk image, and builds the Android APK, signed with the keystore in the `ANDROID_KEYSTORE_BASE64` secret (with `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`; without them the release has no APK);
 3. signs the update manifest with the `RDPGATE_UPDATE_KEY` secret;
 4. **only then** commits the version bump, tags it, and publishes the release.
 
@@ -294,6 +304,7 @@ Uninstall: `& "C:\Program Files\RDPGate\uninstall-server.ps1"` (add `-RemoveData
 cargo test --workspace
 cargo build --release -p rdpgate-server -p rdpgate-client -p rdpgate-app
 ./scripts/build-release.sh        # macOS: builds every package into dist/ (needs cargo-xwin for Windows)
+./scripts/build-android.sh        # Android APK (debug; `release` for a release build): needs the NDK, cargo-ndk, Gradle, JDK 17
 ```
 
 | Crate | |
@@ -302,6 +313,8 @@ cargo build --release -p rdpgate-server -p rdpgate-client -p rdpgate-app
 | `crates/rdpgate-server` | The Windows agent: TLS, beacon publisher, passkey portal, firewall grants, service |
 | `crates/rdpgate-client` | Client library and the `rdpgate` command-line tool |
 | `crates/rdpgate-app` | The desktop app (egui) for macOS and Windows |
+| `crates/rdpgate-android` | The client library for the Android app (JNI) |
+| `android/` | The Android app (Kotlin, Jetpack Compose); Gradle project |
 | `crates/rdpgate-release` | Release tooling: signing key and signed update manifest |
 | `packaging/` | Inno Setup scripts (`server.iss`, `client.iss`), PowerShell hardening, macOS bundle files |
 

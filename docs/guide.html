@@ -39,6 +39,7 @@
     <li><a href="#server">Server: the Windows PC</a></li>
     <li><a href="#client">Client: your Mac or PC</a></li>
     <li><a href="#access">Signing in and connecting</a></li>
+    <li><a href="#android">Android phone or tablet</a></li>
     <li><a href="#browser">Browser sign-in (optional)</a></li>
     <li><a href="#operate">Day-to-day operation</a></li>
     <li><a href="#trouble">Troubleshooting</a></li>
@@ -58,6 +59,7 @@
     <tr><th>Phone</th><td>Any authenticator app: Google or Microsoft Authenticator, 1Password, Bitwarden and so on.</td></tr>
     <tr><th>Mac client</th><td>macOS 11 or later, and Microsoft's free <a href="https://apps.apple.com/app/windows-app/id1295203466">Windows App</a> for the Remote Desktop session itself.</td></tr>
     <tr><th>Windows client</th><td>Nothing extra: RDP Gate uses the built-in Remote Desktop Connection.</td></tr>
+    <tr><th>Android client</th><td>A phone or tablet, and Microsoft's free <a href="https://play.google.com/store/apps/details?id=com.microsoft.rdc.androidx">Windows App</a> from Google Play for the Remote Desktop session itself. See <a href="#android">Android</a>.</td></tr>
   </table>
   <p>Download everything from the <a href="https://github.com/parthh37/rdpgate/releases">Releases page</a>, and check files against <code>SHA256SUMS.txt</code> there.</p>
 </section>
@@ -261,6 +263,33 @@ rdpgate settings                # show the Remote Desktop settings
 rdpgate settings --display all-monitors --drives on   # change them (--help lists all)
 rdpgate password                # remember your Windows password (--forget, --copy on a Mac)
 rdpgate lock                    # close access for this network now</code></pre>
+    </li>
+  </ol>
+</section>
+
+<!-- ================================================================== -->
+<section id="android">
+  <h2>Android phone or tablet</h2>
+  <p class="section-lede">The Android app signs in the same way, with its own device key and a 6-digit code. The Remote Desktop session itself runs in Microsoft's Windows App.</p>
+
+  <ol class="setup">
+    <li id="android-install">
+      <h3>Install the app</h3>
+      <p>On the phone, download <a href="https://github.com/parthh37/rdpgate/releases/latest/download/RDP-Gate-Android.apk"><code>RDP-Gate-Android.apk</code></a> (or <code>RDP-Gate-&lt;version&gt;-Android.apk</code> from the <a href="https://github.com/parthh37/rdpgate/releases">Releases page</a>) and open it. The first time, Android asks to <strong>allow your browser to install apps</strong>: allow it, install, then turn it off again if you like.</p>
+      <p>Also install Microsoft's free <a href="https://play.google.com/store/apps/details?id=com.microsoft.rdc.androidx">Windows App</a> from Google Play.</p>
+    </li>
+
+    <li id="android-enroll">
+      <h3>Enroll it like a computer</h3>
+      <p>Name the phone and choose a passphrase, as in <a href="#device-key">Create this computer's key</a>. Copy the phone's key (the line starting with <code>rdpgate-ed25519:</code>) to <strong>RDP Gate Server &gt; Computers</strong>, check the fingerprints match, then paste the <a href="#card">server card</a> back into the app.</p>
+    </li>
+
+    <li id="android-connect">
+      <h3>Sign in and open Remote Desktop</h3>
+      <p>Enter your passphrase and the 6-digit code and choose <strong>Sign in</strong>. The app finds your PC, checks it's really yours and opens the firewall for the phone's address. <strong>Open Remote Desktop</strong> then hands the connection to Windows App.</p>
+      <p>If Windows App doesn't pick up the connection, add the address the app shows as a PC in Windows App by hand.</p>
+      <p class="note warn">On mobile data, the IPv4 address is usually carrier-grade NAT, shared by many customers, and RDP Gate refuses it. It works over IPv6 when both your carrier and your home connection have it, or over Wi-Fi.</p>
+      <p class="note">The Android app has no <em>Keep me signed in</em> yet and doesn't update itself: install new versions from the Releases page over the old one. Your key and settings are kept.</p>
     </li>
   </ol>
 </section>

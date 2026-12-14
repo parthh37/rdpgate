@@ -28,7 +28,7 @@
 
 <section class="hero">
   <div class="hero-copy">
-    <p class="kicker">Open source · Windows server · Mac &amp; Windows clients · no static IP</p>
+    <p class="kicker">Open source · Windows server · Mac, Windows &amp; Android clients · no static IP</p>
     <h1>Port 3389 stays closed.<br><span>Until it's you.</span></h1>
     <p class="lede">RDP Gate keeps Remote Desktop invisible to the internet. Sign in from your own computer with its device key and a 6-digit code, and Windows Firewall opens for your IP address only. When you disconnect, it closes again. No static IP, no DNS name, no VPN.</p>
     <div class="actions">
@@ -196,8 +196,14 @@
       <span><code>RDP-Gate-macOS.dmg</code>: drag RDP Gate to Applications. Intel and Apple silicon.</span>
       <span class="get">Download for Mac</span>
     </a>
+    <a class="card" href="https://github.com/parthh37/rdpgate/releases/latest/download/RDP-Gate-Android.apk">
+      <span class="os">Android</span>
+      <strong>Android app</strong>
+      <span><code>RDP-Gate-Android.apk</code>: for your phone or tablet. Remote Desktop itself runs in Microsoft's free Windows App from Google Play.</span>
+      <span class="get">Download for Android</span>
+    </a>
   </div>
-  <p class="fine">Each link downloads the latest version. Builds aren't Apple- or Microsoft-signed yet. On a Mac, right-click the app and choose Open the first time. On Windows, at the SmartScreen prompt choose More info, then Run anyway. Portable zips, every older version and <code>SHA256SUMS.txt</code> to check downloads against are on the <a href="https://github.com/parthh37/rdpgate/releases/latest">release page</a>.</p>
+  <p class="fine">Each link downloads the latest version. Builds aren't Apple- or Microsoft-signed yet. On a Mac, right-click the app and choose Open the first time. On Windows, at the SmartScreen prompt choose More info, then Run anyway. On Android, allow your browser to install apps when it asks; the Android app doesn't update itself yet, so install new versions from here. Portable zips, every older version and <code>SHA256SUMS.txt</code> to check downloads against are on the <a href="https://github.com/parthh37/rdpgate/releases/latest">release page</a>.</p>
 </section>
 
 <section id="updates" class="band">
@@ -351,7 +357,7 @@
       <div class="vstep-text">
         <h3>Install the app and create a key</h3>
         <p class="where"><span class="at-client">Mac or PC</span></p>
-        <p><strong>Windows:</strong> run <code>RDP-Gate-Client-Setup.exe</code>. No administrator rights needed.<br><strong>Mac:</strong> drag RDP Gate to Applications, right-click it and choose <em>Open</em> the first time, and install Microsoft's free <a href="https://apps.apple.com/app/windows-app/id1295203466">Windows App</a>.</p>
+        <p><strong>Windows:</strong> run <code>RDP-Gate-Client-Setup.exe</code>. No administrator rights needed.<br><strong>Mac:</strong> drag RDP Gate to Applications, right-click it and choose <em>Open</em> the first time, and install Microsoft's free <a href="https://apps.apple.com/app/windows-app/id1295203466">Windows App</a>.<br><strong>Android:</strong> open <code>RDP-Gate-Android.apk</code> on the phone (allow your browser to install apps when asked), and install Microsoft's free <a href="https://play.google.com/store/apps/details?id=com.microsoft.rdc.androidx">Windows App</a> from Google Play. The phone is enrolled just like a computer.</p>
         <p>Then name this computer and choose a passphrase. It encrypts the key on this computer and <strong>can't be recovered</strong>, so keep it in your password manager.</p>
       </div>
       <figure class="vstep-visual window app">
@@ -415,6 +421,7 @@
     <li><strong>Not independently audited.</strong> RDP Gate is new. It builds on audited parts (rustls, RustCrypto, webauthn-rs) and passed an internal adversarial review, but has had no third-party audit.</li>
     <li><strong>Nothing is unbreakable.</strong> A compromised Windows PC or a stolen, unlocked laptop with your passphrase and phone defeats any gate. RDP Gate removes the internet-facing attack surface; it doesn't replace updates and good passwords.</li>
     <li><strong>Windows Home</strong> can't accept Remote Desktop connections at all.</li>
+    <li><strong>Android on mobile data.</strong> Mobile carriers usually share one IPv4 address among many customers, which RDP Gate refuses. It works over IPv6 when your carrier and your home both have it, or over Wi-Fi. The Android app has no <em>Keep me signed in</em> or self-update yet.</li>
   </ul>
 </section>
 
