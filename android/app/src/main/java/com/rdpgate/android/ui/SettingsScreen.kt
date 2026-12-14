@@ -54,7 +54,7 @@ fun SettingsScreen(vm: MainViewModel, status: GateStatus) {
         "This phone's device key",
         subtitle = status.device?.let { "Device name: $it" },
     ) {
-        DeviceKeyBlock(status.publicKey.orEmpty(), status.fingerprint)
+        DeviceKeyBlock(status.enrollCommand ?: status.publicKey.orEmpty(), status.fingerprint)
     }
 
     SectionCard(

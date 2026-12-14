@@ -13,6 +13,8 @@ data class GateStatus(
     val device: String?,
     val publicKey: String?,
     val fingerprint: String?,
+    /** "rdpgate-server device-add NAME KEY": pasting it on the server fills in the name too. */
+    val enrollCommand: String?,
     val rdpUsername: String?,
     val hasCard: Boolean,
     val serverFingerprint: String?,
@@ -20,7 +22,7 @@ data class GateStatus(
     val signedIn: Boolean,
 )
 
-data class DeviceKey(val device: String, val publicKey: String, val fingerprint: String)
+data class DeviceKey(val device: String, val publicKey: String, val fingerprint: String, val enrollCommand: String)
 
 enum class RdpCheck { Verified, Unchecked }
 
@@ -57,6 +59,7 @@ class RdpGateRepository(context: Context) {
             device = j.stringOrNull("device"),
             publicKey = j.stringOrNull("publicKey"),
             fingerprint = j.stringOrNull("fingerprint"),
+            enrollCommand = j.stringOrNull("enrollCommand"),
             rdpUsername = j.stringOrNull("rdpUsername"),
             hasCard = j.optBoolean("hasCard"),
             serverFingerprint = j.stringOrNull("serverFingerprint"),
@@ -70,6 +73,7 @@ class RdpGateRepository(context: Context) {
             device = j.getString("device"),
             publicKey = j.getString("publicKey"),
             fingerprint = j.getString("fingerprint"),
+            enrollCommand = j.getString("enrollCommand"),
         )
     }
 

@@ -75,9 +75,9 @@ fun CardScreen(vm: MainViewModel, status: GateStatus) {
     SectionCard(
         "1  Add this phone on your PC",
         subtitle = "On the Windows PC, open RDP Gate Server → Computers → Add a computer and paste " +
-            "this device key. Then choose Copy server card.",
+            "this whole line: it fills in the phone's name too. Then choose Copy server card.",
     ) {
-        DeviceKeyBlock(status.publicKey.orEmpty(), status.fingerprint)
+        DeviceKeyBlock(status.enrollCommand ?: status.publicKey.orEmpty(), status.fingerprint)
     }
     SectionCard(
         "2  Paste the server card",

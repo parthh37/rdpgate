@@ -64,6 +64,7 @@ pub fn status(dir: &Path) -> Value {
         "device": cfg.as_ref().map(|c| c.device.clone()),
         "publicKey": id.as_ref().map(|i| i.public_key.clone()),
         "fingerprint": id.as_ref().map(|i| i.fingerprint.clone()),
+        "enrollCommand": id.as_ref().map(client::Identity::enroll_command),
         "rdpUsername": cfg.as_ref().and_then(|c| c.rdp_username.clone()),
         "hasCard": server.is_some(),
         "serverFingerprint": server,
@@ -75,7 +76,13 @@ pub fn status(dir: &Path) -> Value {
 pub fn create_device(dir: &Path, device: &str, passphrase: &str, rdp_username: &str) -> Value {
     let user = Some(rdp_username.trim().to_string()).filter(|u| !u.is_empty());
     match client::create_device(dir, device.trim(), user, passphrase, false) {
-        Ok(id) => json!({ "ok": true, "device": id.device, "publicKey": id.public_key, "fingerprint": id.fingerprint }),
+        Ok(id) => json!({
+            "ok": true,
+            "enrollCommand": id.enroll_command(),
+            "device": id.device,
+            "publicKey": id.public_key,
+            "fingerprint": id.fingerprint,
+        }),
         Err(e) => fail(e),
     }
 }
@@ -249,6 +256,8 @@ mod tests {
         let s = status(&dir);
         assert_eq!((s["setUp"].as_bool(), s["rdpUsername"].as_str()), (Some(true), Some("alice")));
         assert_eq!(s["publicKey"], made["publicKey"]);
+        let line = format!("rdpgate-server device-add phone {}", made["publicKey"].as_str().unwrap());
+        assert_eq!((s["enrollCommand"].as_str(), made["enrollCommand"].as_str()), (Some(line.as_str()), Some(line.as_str())));
         assert_eq!(s["signedIn"], false);
 
         assert_eq!(set_card(&dir, "rdpgate-card:nonsense")["ok"], false);

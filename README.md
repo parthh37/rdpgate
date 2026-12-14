@@ -146,7 +146,7 @@ The window shows the device fingerprint (check it matches the app) and a **serve
 
 On the phone or tablet, download **`RDP-Gate-<version>-Android.apk`** from [Releases](https://github.com/parthh37/rdpgate/releases) and open it. Android asks to **allow your browser to install apps** the first time: allow it, install, then turn it off again if you like. Also install Microsoft's free **[Windows App](https://play.google.com/store/apps/details?id=com.microsoft.rdc.androidx)** from Google Play: it runs the Remote Desktop session.
 
-Enroll the phone the same way as a computer: name it and choose a passphrase, copy the phone's key (`rdpgate-ed25519:…`) to **RDP Gate Server → Computers** (send it to yourself, or type it on the PC), check the fingerprints match, then paste the server card back into the app. Each phone gets its own key, so you can remove it on its own.
+Enroll the phone the same way as a computer: name it and choose a passphrase, copy the phone's enrollment line (`rdpgate-server device-add <name> rdpgate-ed25519:…`) to **RDP Gate Server → Computers** (send it to yourself, or type it on the PC). The line fills in the phone's name, and the server only lets the phone in under that exact name. Check the fingerprints match, then paste the server card back into the app. Each phone gets its own key, so you can remove it on its own.
 
 ### 5. Connect
 
