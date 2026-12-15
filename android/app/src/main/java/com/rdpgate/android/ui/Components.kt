@@ -159,17 +159,21 @@ fun CodeBlock(text: String, modifier: Modifier = Modifier) {
     }
 }
 
-/** This phone's device key with Copy and Share, and its fingerprint. */
+/**
+ * The line that enrolls this phone ("rdpgate-server device-add NAME KEY") with
+ * Copy and Share, and its fingerprint. The whole line carries the device name,
+ * so the server fills in the name the phone signs in with.
+ */
 @Composable
-fun DeviceKeyBlock(publicKey: String, fingerprint: String?) {
+fun DeviceKeyBlock(enrollCommand: String, fingerprint: String?) {
     val context = LocalContext.current
-    CodeBlock(publicKey)
+    CodeBlock(enrollCommand)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(onClick = {
-            SystemActions.copy(context, "RDP Gate device key", publicKey)
+            SystemActions.copy(context, "RDP Gate enrollment line", enrollCommand)
         }) { Text("Copy") }
         OutlinedButton(onClick = {
-            SystemActions.share(context, "Share device key", publicKey)
+            SystemActions.share(context, "Share enrollment line", enrollCommand)
         }) { Text("Share") }
     }
     if (fingerprint != null) {

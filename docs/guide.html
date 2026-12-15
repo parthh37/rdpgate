@@ -281,7 +281,7 @@ rdpgate lock                    # close access for this network now</code></pre>
 
     <li id="android-enroll">
       <h3>Enroll it like a computer</h3>
-      <p>Name the phone and choose a passphrase, as in <a href="#device-key">Create this computer's key</a>. Copy the phone's key (the line starting with <code>rdpgate-ed25519:</code>) to <strong>RDP Gate Server &gt; Computers</strong>, check the fingerprints match, then paste the <a href="#card">server card</a> back into the app.</p>
+      <p>Name the phone and choose a passphrase, as in <a href="#device-key">Create this computer's key</a>. Copy the phone's enrollment line (<code>rdpgate-server device-add &lt;name&gt; rdpgate-ed25519:…</code>) to <strong>RDP Gate Server &gt; Computers</strong>. It fills in the phone's name, and the server only lets the phone in under that exact name. Check the fingerprints match, then paste the <a href="#card">server card</a> back into the app.</p>
     </li>
 
     <li id="android-connect">
