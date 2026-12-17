@@ -19,9 +19,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import com.rdpgate.android.DeviceUnlock
 import com.rdpgate.android.GateStatus
 import com.rdpgate.android.MainViewModel
 
@@ -70,6 +72,25 @@ fun SettingsScreen(vm: MainViewModel, status: GateStatus) {
             }
         }
         ServerCardInput(vm, buttonText = "Replace server card")
+    }
+
+    SectionCard("Stay signed in") {
+        val context = LocalContext.current
+        when {
+            status.remembered -> {
+                Text(
+                    "This phone stays signed in: your fingerprint, face or screen lock opens access, " +
+                        "with no passphrase or code. It signs out by itself if its fingerprints or screen " +
+                        "lock change, or if you remove it on the server.",
+                )
+                OutlinedButton(onClick = vm::stopStayingSignedIn, enabled = idle) { Text("Sign out of this phone") }
+            }
+            DeviceUnlock.available(context) -> Hint(
+                "Off. Tick Keep me signed in when you next sign in, and from then on your fingerprint, " +
+                    "face or screen lock opens access.",
+            )
+            else -> Hint(DeviceUnlock.unavailableReason(context))
+        }
     }
 
     SectionCard(

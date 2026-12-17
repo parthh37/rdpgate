@@ -6,7 +6,7 @@
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
-use jni::sys::jstring;
+use jni::sys::{jboolean, jstring};
 use serde_json::Value;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -79,8 +79,39 @@ pub extern "system" fn Java_com_rdpgate_android_Native_signIn(
     dir: JString,
     passphrase: JString,
     code: JString,
+    keep: jboolean,
+    android_id: JString,
 ) -> jstring {
-    call(env, [&dir, &passphrase, &code], |[dir, passphrase, code]| super::sign_in(Path::new(&dir), &passphrase, &code))
+    call(env, [&dir, &passphrase, &code, &android_id], |[dir, passphrase, code, id]| {
+        super::sign_in(Path::new(&dir), &passphrase, &code, keep != 0, &id)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rdpgate_android_Native_openRemembered(
+    env: JNIEnv,
+    _: JClass,
+    dir: JString,
+    secret: JString,
+    android_id: JString,
+) -> jstring {
+    call(env, [&dir, &secret, &android_id], |[dir, secret, id]| {
+        let secret = zeroize::Zeroizing::new(secret);
+        super::open_remembered(Path::new(&dir), &secret, &id)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rdpgate_android_Native_unlockRemembered(env: JNIEnv, _: JClass, dir: JString, secret: JString) -> jstring {
+    call(env, [&dir, &secret], |[dir, secret]| {
+        let secret = zeroize::Zeroizing::new(secret);
+        super::unlock_remembered(Path::new(&dir), &secret)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rdpgate_android_Native_forgetRemembered(env: JNIEnv, _: JClass, dir: JString) -> jstring {
+    call(env, [&dir], |[dir]| super::forget_remembered(Path::new(&dir)))
 }
 
 #[unsafe(no_mangle)]

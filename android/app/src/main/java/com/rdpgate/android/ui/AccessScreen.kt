@@ -38,6 +38,9 @@ fun AccessScreen(vm: MainViewModel, grant: Grant) {
     val context = LocalContext.current
     val busy = vm.state.busy
     val idle = busy == null
+    val unlock = rememberUnlock(vm)
+    val status = vm.state.status
+    val remembered = status?.remembered == true
 
     // Open Remote Desktop by itself right after a sign-in whose certificate check passed.
     LaunchedEffect(grant) {
@@ -95,7 +98,14 @@ fun AccessScreen(vm: MainViewModel, grant: Grant) {
 
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
         OutlinedButton(
-            onClick = vm::closeAccess,
+            onClick = {
+                // Reopened after Android closed the app: the key isn't held any more.
+                if (status?.signedIn != true && remembered) {
+                    unlock("Close access") { vm.closeAccess(it) }
+                } else {
+                    vm.closeAccess()
+                }
+            },
             enabled = idle,
             modifier = Modifier.weight(1f).heightIn(min = 48.dp),
         ) { Text("Close access") }
@@ -106,8 +116,13 @@ fun AccessScreen(vm: MainViewModel, grant: Grant) {
         ) { Text("Done") }
     }
     Hint(
-        "Close access shuts Remote Desktop in the PC's firewall now. Done locks this phone's key " +
-            "again and leaves access to close by itself, as described above.",
+        if (remembered) {
+            "Close access shuts Remote Desktop in the PC's firewall now. Done leaves access to close by " +
+                "itself, as described above. This phone stays signed in: your fingerprint opens access again."
+        } else {
+            "Close access shuts Remote Desktop in the PC's firewall now. Done locks this phone's key " +
+                "again and leaves access to close by itself, as described above."
+        },
     )
 }
 
