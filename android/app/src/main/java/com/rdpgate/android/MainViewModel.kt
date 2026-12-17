@@ -15,7 +15,7 @@ data class UiState(
     val version: String = "",
     /** Null until the first status read succeeds. */
     val status: GateStatus? = null,
-    /** Set after a successful sign-in, until Close access or Done. */
+    /** Set after a successful sign-in, until Close access or Done (kept across restarts until it expires). */
     val grant: Grant? = null,
     /** Progress text while a native call runs; null when idle. */
     val busy: String? = null,
@@ -46,6 +46,7 @@ val UiState.screen: Screen
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repo = RdpGateRepository(application)
+    private val app: Application get() = getApplication()
 
     var state by mutableStateOf(UiState())
         private set
@@ -62,6 +63,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var userField by mutableStateOf("")
 
+    /** "Keep me signed in on this phone" on the sign-in form. */
+    var keepSignedIn by mutableStateOf(true)
+
+    /** A remembered phone shows the passphrase form only when asked to. */
+    var usePassphrase by mutableStateOf(false)
+
+    /** The fingerprint prompt opens by itself once, when the app starts. */
+    private var autoUnlockDone = false
+
     init {
         refresh()
     }
@@ -69,9 +79,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refresh() {
         perform("Loading…", task = {
             val version = runCatching { repo.version() }.getOrDefault("")
-            version to repo.status()
-        }) { (version, status) ->
-            state = state.copy(version = version, status = status)
+            var status = repo.status()
+            // Both halves of a remembered sign-in, or neither.
+            if (status.remembered != DeviceUnlock.hasSecret(app)) {
+                runCatching { repo.forgetRemembered() }
+                DeviceUnlock.forget(app)
+                status = repo.status()
+            }
+            val saved = if (status.setUp && status.hasCard) repo.savedGrant() else null
+            Triple(version, status, saved)
+        }) { (version, status, saved) ->
+            state = state.copy(version = version, status = status, grant = state.grant ?: saved)
         }
     }
 
@@ -119,32 +137,102 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val totp = code
         if (pass.isEmpty()) return showError("Enter your passphrase.")
         if (totp.length != CODE_LENGTH) return showError("Enter the 6-digit code from your authenticator app.")
+        val keep = keepSignedIn && DeviceUnlock.available(app)
         perform("Finding your PC, checking its identity…", task = {
-            repo.signIn(pass, totp) to statusOrNull()
+            val signedIn = repo.signIn(pass, totp, keep)
+            val note = keepSignIn(signedIn)
+            Triple(signedIn.grant, statusOrNull(), note)
         }, orElse = {
             code = ""
-        }) { (grant, status) ->
+        }) { (grant, status, note) ->
             passphrase = ""
             code = ""
-            state = state.copy(
-                grant = grant,
-                status = status ?: state.status,
-                // Like the desktop app: open straight away only when the PC's
-                // Remote Desktop certificate checked out.
-                autoOpen = grant.rdpCheck == RdpCheck.Verified,
-                launch = null,
-            )
+            usePassphrase = false
+            opened(grant, status, note)
         }
+    }
+
+    /**
+     * Keeps what lets this phone open access again behind the Keystore.
+     * Returns a note when staying signed in was asked for but didn't work.
+     */
+    private fun keepSignIn(signedIn: SignedIn): String? {
+        val secret = signedIn.unlockSecret
+        if (secret == null) {
+            DeviceUnlock.forget(app)
+            return signedIn.notKept?.let { "Signed in, but this phone won't stay signed in: $it" }
+        }
+        return try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) throw IllegalStateException(DeviceUnlock.unavailableReason(app))
+            DeviceUnlock.store(app, secret)
+            null
+        } catch (e: Exception) {
+            runCatching { repo.forgetRemembered() }
+            DeviceUnlock.forget(app)
+            "Signed in, but this phone couldn't stay signed in: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
+    /** True once per app start: the sign-in screen opens the fingerprint prompt by itself. */
+    fun takeAutoUnlock(): Boolean {
+        if (autoUnlockDone || state.busy != null) return false
+        autoUnlockDone = true
+        return true
+    }
+
+    /**
+     * What the fingerprint prompt ended with: [use] gets the secret; a phone
+     * that is no longer remembered goes back to passphrase and code.
+     */
+    fun onUnlock(outcome: DeviceUnlock.Outcome, use: (String) -> Unit) {
+        when (outcome) {
+            is DeviceUnlock.Outcome.Secret -> use(outcome.secret)
+            DeviceUnlock.Outcome.Cancelled -> Unit
+            is DeviceUnlock.Outcome.Gone -> perform("Signing out…", task = {
+                runCatching { repo.forgetRemembered() }
+                DeviceUnlock.forget(app)
+                statusOrNull()
+            }) { status ->
+                state = state.copy(status = status ?: state.status, error = outcome.message)
+            }
+            is DeviceUnlock.Outcome.Failed -> showError(outcome.message)
+        }
+    }
+
+    /** Opens access with the secret the fingerprint prompt released: no passphrase or code. */
+    fun openRemembered(secret: String) {
+        perform("Finding your PC, checking its identity…", task = {
+            repo.openRemembered(secret) to statusOrNull()
+        }) { (grant, status) ->
+            opened(grant, status, null)
+        }
+    }
+
+    private fun opened(grant: Grant, status: GateStatus?, note: String?) {
+        state = state.copy(
+            grant = grant,
+            status = status ?: state.status,
+            // Like the desktop app: open straight away only when the PC's
+            // Remote Desktop certificate checked out.
+            autoOpen = grant.rdpCheck == RdpCheck.Verified,
+            launch = null,
+            notice = note,
+        )
     }
 
     fun onLaunched(outcome: RemoteDesktopLauncher.Outcome) {
         state = state.copy(launch = outcome, autoOpen = false)
     }
 
-    fun closeAccess() {
+    /**
+     * Closes access in the PC's firewall. After a restart the key isn't held
+     * any more: a remembered phone passes the [secret] its fingerprint released.
+     */
+    fun closeAccess(secret: String? = null) {
         perform("Closing access…", task = {
+            if (secret != null) repo.unlockRemembered(secret)
             val ip = repo.lock()
-            RemoteDesktopLauncher.clearFiles(getApplication<Application>())
+            RemoteDesktopLauncher.clearFiles(app)
             ip to statusOrNull()
         }) { (ip, status) ->
             state = state.copy(
@@ -158,12 +246,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun done() {
-        perform("Signing out…", task = {
+        perform("Finishing…", task = {
             repo.forget()
-            RemoteDesktopLauncher.clearFiles(getApplication<Application>())
+            repo.clearGrant()
+            RemoteDesktopLauncher.clearFiles(app)
             statusOrNull()
         }) { status ->
             state = state.copy(grant = null, launch = null, autoOpen = false, status = status ?: state.status)
+        }
+    }
+
+    /** Settings: this phone stops staying signed in. */
+    fun stopStayingSignedIn() {
+        perform("Signing out…", task = {
+            repo.forgetRemembered()
+            DeviceUnlock.forget(app)
+            statusOrNull()
+        }) { status ->
+            state = state.copy(
+                status = status ?: state.status,
+                notice = "This phone no longer stays signed in. Next time, sign in with your passphrase and code.",
+            )
         }
     }
 
@@ -195,7 +298,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun removeKey() {
         perform("Removing this phone's key…", task = {
             repo.reset()
-            RemoteDesktopLauncher.clearFiles(getApplication<Application>())
+            DeviceUnlock.forget(app)
+            RemoteDesktopLauncher.clearFiles(app)
             repo.status()
         }) { status ->
             setupDevice = defaultDeviceName()
@@ -206,6 +310,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             passphrase = ""
             code = ""
             userField = ""
+            usePassphrase = false
             state = state.copy(
                 status = status,
                 grant = null,
@@ -232,7 +337,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (state.busy != null) return
         state = state.copy(busy = busy, error = null, interception = false, notice = null)
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) { runCatching { task() } }
+            val result = withContext(Dispatchers.IO) {
+                runCatching { task() }.onFailure { e ->
+                    // The server or this phone no longer remembers it: drop the Keystore half too.
+                    if ((e as? GateException)?.forgotten == true) DeviceUnlock.forget(app)
+                }
+            }
+            val status = if (result.isFailure) withContext(Dispatchers.IO) { statusOrNull() } else null
             state = state.copy(busy = null)
             result.fold(
                 onSuccess = { then(it) },
@@ -241,6 +352,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     state = state.copy(
                         error = e.message ?: "Something went wrong.",
                         interception = gate?.interception == true,
+                        status = status ?: state.status,
                     )
                     orElse()
                 },

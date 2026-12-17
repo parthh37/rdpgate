@@ -75,7 +75,8 @@ pub struct ClientConfig {
     /// Connect here first (tests, or `--address`).
     #[serde(skip)]
     pub connect_override: Option<SocketAddr>,
-    /// Tests: send this hardware digest and keep nothing sealed.
+    /// Send this hardware digest and keep nothing sealed: tests, and Android,
+    /// which keeps what it remembers itself (behind the phone's Keystore).
     #[serde(skip)]
     pub hw_override: Option<String>,
 }
@@ -617,8 +618,12 @@ fn not_remembered(dir: &Path, resp: &Response) -> Option<String> {
     if let Some(f) = why.get_mut(0..1) {
         f.make_ascii_uppercase();
     }
-    Some(format!("{why}. Sign in with your passphrase and code."))
+    Some(format!("{why}. {SIGN_IN_AGAIN}"))
 }
+
+/// How an error from [`open`] or [`follow`] ends when the server no longer
+/// remembers this computer (and it was forgotten here too).
+pub const SIGN_IN_AGAIN: &str = "Sign in with your passphrase and code.";
 
 /// The grant a successful sign-in (or auto-mode move) answered with.
 async fn opened(cfg: &ClientConfig, key: &SigningKey, resp: Response, target: Target, rest: &[Target]) -> Grant {

@@ -4223,12 +4223,16 @@ dependencies = [
 name = "rdpgate-android"
 version = "1.6.0"
 dependencies = [
+ "chacha20poly1305",
  "ed25519-dalek",
+ "hex",
  "jni 0.21.1",
  "rdpgate-client",
  "rdpgate-core",
  "serde_json",
+ "sha2 0.11.1",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
