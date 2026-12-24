@@ -8,7 +8,7 @@
 //! man-in-the-middle.
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -39,6 +39,30 @@ pub const OP_FOLLOW: &str = "follow";
 /// Auto mode: open access for a remembered computer without a passphrase
 /// or code (the `auto` token and `hw` from its sign-in with a code).
 pub const OP_OPEN: &str = "open";
+/// What this computer may do: whose it is, how that person can sign in and
+/// which computers they may use. Opens nothing.
+pub const OP_INFO: &str = "info";
+/// A new computer enrolls itself with a one-time `invite`. The only request
+/// from a computer the server doesn't know: it is signed with the key it
+/// carries ([`Request::key`]).
+pub const OP_JOIN: &str = "join";
+/// Start signing in with `provider` (Google, Microsoft…): the answer has the
+/// address to open in the browser.
+pub const OP_OIDC_BEGIN: &str = "oidc-begin";
+/// Finish it: `login` from [`OP_OIDC_BEGIN`], and the `code` and `state` the
+/// browser came back with. Then like [`OP_TOTP`].
+pub const OP_OIDC: &str = "oidc";
+/// Turns this connection into a Remote Desktop connection to `computer`,
+/// for the `session` a sign-in with `tunnel` gave.
+pub const OP_TUNNEL: &str = "tunnel";
+/// Where the browser returns to after signing in with a provider: the app
+/// listens here while it waits. One fixed address, because providers only
+/// send people back to addresses registered with them.
+pub const OAUTH_PORT: u16 = 47480;
+pub const OAUTH_REDIRECT: &str = "http://localhost:47480/callback";
+/// Starts the error a sign-in gets when this server only lets Remote Desktop
+/// through itself: ask again with [`Payload::tunnel`]. Nothing was used up.
+pub const TUNNEL_ONLY: &str = "through the server only: ";
 /// The error [`OP_FOLLOW`] gets when this computer has no open access.
 pub const CLOSED: &str = "access has closed";
 /// Starts every error that means the server no longer remembers this
@@ -71,6 +95,9 @@ pub struct Request {
     pub payload: Vec<u8>,
     #[serde(with = "crate::b64")]
     pub sig: Vec<u8>,
+    /// For [`OP_JOIN`]: the public key to enroll, which `sig` is made with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -97,6 +124,38 @@ pub struct Payload {
     /// staying signed in is turned off there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep: bool,
+    /// For [`OP_JOIN`]: the token from the invite.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub invite: String,
+    /// For [`OP_OIDC_BEGIN`]: [`Method::id`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+    /// For [`OP_OIDC`]: [`Response::login`], and what the browser came back with.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub login: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub state: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
+    /// With any sign-in: send Remote Desktop through the server's sign-in
+    /// port instead of opening the firewall for this address.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tunnel: bool,
+    /// For [`OP_TUNNEL`] and [`OP_REVOKE`]: [`Response::session`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session: String,
+    /// For [`OP_TUNNEL`]: a name from [`Response::computers`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub computer: String,
+}
+
+/// A way to sign in, offered by the server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Method {
+    /// "totp", or a provider's id.
+    pub id: String,
+    /// "Google", for the button.
+    pub name: String,
 }
 
 /// Every server reply. Before the device is authenticated, errors are a bare
@@ -131,6 +190,30 @@ pub struct Response {
     /// ([`OP_FOLLOW`]) with no passphrase or code, until its hardware changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<String>,
+    /// Whose computer this is (after a sign-in, [`OP_INFO`] and [`OP_JOIN`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// The Windows account this person uses there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_account: Option<String>,
+    /// How this person can sign in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<Method>,
+    /// The computers this person may use; "this-pc" is the server itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub computers: Vec<String>,
+    /// After [`OP_JOIN`], for a person without codes yet: the `otpauth://`
+    /// link for their authenticator app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otpauth: Option<String>,
+    /// After [`OP_OIDC_BEGIN`]: the page to open, and the id to finish with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
+    /// After a sign-in with [`Payload::tunnel`]: what [`OP_TUNNEL`] needs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// First frame the server sends: proof that it holds the pinned server key,
@@ -171,7 +254,7 @@ fn signed_bytes(binding: &[u8], payload: &[u8]) -> Vec<u8> {
 pub fn sign(key: &SigningKey, binding: &[u8], p: &Payload) -> Request {
     let payload = serde_json::to_vec(p).expect("payload serializes");
     let sig = key.sign(&signed_bytes(binding, &payload));
-    Request { device: p.device.clone(), payload, sig: sig.to_bytes().to_vec() }
+    Request { device: p.device.clone(), payload, sig: sig.to_bytes().to_vec(), key: None }
 }
 
 /// Checks the signature first and parses the payload only afterwards, so no
@@ -212,6 +295,42 @@ pub async fn read_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(r: &mut R) ->
     let mut body = vec![0u8; n];
     r.read_exact(&mut body).await?;
     Ok(serde_json::from_slice(&body)?)
+}
+
+const INVITE_PREFIX: &str = "rdpgate-invite:";
+
+/// Everything a new computer needs to join: where the server is, and a
+/// one-time token that enrolls it. Whoever has it can sign in as `user`, so
+/// it goes over a private channel and expires.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Invite {
+    /// The server card, as [`crate::beacon::Card::encode`] writes it.
+    pub card: String,
+    pub token: String,
+    pub user: String,
+}
+
+impl Invite {
+    pub fn encode(&self) -> String {
+        format!("{INVITE_PREFIX}{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(self).expect("invite serializes")))
+    }
+
+    pub fn decode(s: &str) -> Result<Invite, String> {
+        // Mail and chat apps may break the long line.
+        let s: String = s.split_whitespace().collect();
+        let raw = s
+            .strip_prefix(INVITE_PREFIX)
+            .and_then(|b| URL_SAFE_NO_PAD.decode(b).ok())
+            .ok_or("that is not an invite (it starts with \"rdpgate-invite:\")")?;
+        let i: Invite = serde_json::from_slice(&raw).map_err(|_| "the invite is damaged; copy it again")?;
+        crate::beacon::Card::decode(&i.card)?;
+        Ok(i)
+    }
+
+    /// Whether `s` was meant to be an invite.
+    pub fn looks_like(s: &str) -> bool {
+        s.trim_start().starts_with(INVITE_PREFIX)
+    }
 }
 
 const PUBKEY_PREFIX: &str = "rdpgate-ed25519:";

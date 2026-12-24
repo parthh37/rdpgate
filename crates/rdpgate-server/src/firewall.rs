@@ -42,6 +42,10 @@ pub trait Firewall: Send + Sync + 'static {
     /// it disabled; fails (leaving Remote Desktop alone) if anything, such as
     /// Group Policy, still exposes the port afterwards.
     fn lock_down(&self) -> Result<Vec<String>, String>;
+    /// Lets WireGuard's packets in on `port`, or no longer (`None`).
+    fn ensure_wireguard(&self, _port: Option<u16>) -> Result<(), String> {
+        Ok(())
+    }
     /// The quick part of [`Firewall::audit`]: firewall profiles that are off
     /// or allow inbound traffic. Cheap enough to check every few minutes, so
     /// a firewall someone turned off is noticed while it's off.
@@ -228,6 +232,27 @@ pub mod windows_fw {
         if ok { Ok(out) } else { Err(format!("powershell: {}", out.trim())) }
     }
 
+    /// Replaces rule `name`, or removes it. Ends with an exit code of its own:
+    /// PowerShell counts a lookup that finds nothing as a failure, and most
+    /// servers have no such rule.
+    fn wireguard_rule_script(name: &str, port: Option<u16>) -> String {
+        let add = port.map_or(String::new(), |p| {
+            format!(
+                "New-NetFirewallRule -Name '{name}' -DisplayName '{name}' -Direction Inbound -Action Allow \
+                 -Protocol UDP -LocalPort {p} -Profile Any | Out-Null; "
+            )
+        });
+        format!(
+            "$ErrorActionPreference = 'Stop'; $r = @(Get-NetFirewallRule -Name '{name}' -ErrorAction SilentlyContinue); \
+             if ($r.Count) {{ $r | Remove-NetFirewallRule }}; {add}exit 0"
+        )
+    }
+
+    #[test]
+    fn having_no_wireguard_rule_is_not_an_error() {
+        powershell(&wireguard_rule_script("RDPGate-Test-NoSuchRule", None)).unwrap();
+    }
+
     /// The IP comes from the TCP socket, never from client input, and is
     /// re-rendered from a parsed `IpAddr`, so it cannot smuggle extra
     /// netsh arguments.
@@ -365,6 +390,10 @@ Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action Allow -E
                 ports.join(",")
             ))
             .map(|_| ())
+        }
+
+        fn ensure_wireguard(&self, port: Option<u16>) -> Result<(), String> {
+            powershell(&wireguard_rule_script("RDPGate-WireGuard", port)).map(|_| ())
         }
 
         fn lock_down(&self) -> Result<Vec<String>, String> {

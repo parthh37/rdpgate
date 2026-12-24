@@ -120,30 +120,74 @@ function downloadRdp(host, port) {
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 
+// What the server says when signing in with a service didn't work out.
+const FAILED = {
+  account: 'That account may not sign in here. Ask whoever runs the server to add it.',
+  cancelled: 'Cancelled. Try again.',
+  expired: 'That took too long, or was started in another browser. Try again.',
+  service: "The sign-in service didn't answer as expected. Try again, or see the server log.",
+};
+
 function login() {
   const go = $('go');
+  const ways = $('ways');
   let revokeToken = '';
+
+  function show(g) {
+    revokeToken = g.revoke_token;
+    $('ip').textContent = g.ip;
+    $('target').textContent = g.rdp_host + (g.rdp_port === 3389 ? '' : ':' + g.rdp_port);
+    $('until').textContent = clock(g.expires);
+    $('max').textContent = clock(g.hard_expires);
+    $('rdp').onclick = () => downloadRdp(g.rdp_host, g.rdp_port);
+    if (g.rdp_sha256) {
+      $('sha256').textContent = g.rdp_sha256;
+      $('sha1').textContent = g.rdp_sha1;
+      $('certnote').hidden = false;
+    }
+    $('granted').hidden = false;
+    ways.hidden = true;
+    say('Access is open for your IP address.', 'good');
+  }
+
+  // Back from a sign-in service: a one-time id after the #, taken out of the
+  // address bar and history at once.
+  const back = new URLSearchParams(location.hash.slice(1));
+  if (location.hash) history.replaceState(null, '', location.pathname);
+  if (back.has('failed')) say(FAILED[back.get('failed')] || FAILED.service, 'bad');
+  if (back.has('signed-in')) {
+    ways.hidden = true;
+    say('Opening access…');
+    api('oauth/finish', { 'X-Login-ID': back.get('signed-in') }).then(show, (e) => {
+      ways.hidden = false;
+      say(explain(e), 'bad');
+    });
+  }
+
+  api('methods').then((m) => {
+    const list = $('services');
+    for (const s of m.services) {
+      const a = document.createElement('a');
+      a.className = 'button secondary';
+      a.href = base + 'oauth/start?with=' + encodeURIComponent(s.id);
+      a.textContent = 'Sign in with ' + s.name;
+      list.append(a);
+    }
+    // With no passkey yet, don't offer one first.
+    if (!m.passkeys && m.services.length) go.hidden = true;
+  }).catch(() => { /* the passkey button still works */ });
+
+  if (!window.PublicKeyCredential) {
+    go.disabled = true;
+    go.textContent = 'This browser does not support passkeys';
+  }
   go.addEventListener('click', async () => {
     go.disabled = true;
     try {
       say('Waiting for your passkey…');
       const begin = await api('login/begin');
       const cred = await navigator.credentials.get(requestOptions(begin.options));
-      const g = await api('login/finish', { 'X-Login-ID': begin.login_id }, assertionJSON(cred));
-      revokeToken = g.revoke_token;
-      $('ip').textContent = g.ip;
-      $('target').textContent = g.rdp_host + (g.rdp_port === 3389 ? '' : ':' + g.rdp_port);
-      $('until').textContent = clock(g.expires);
-      $('max').textContent = clock(g.hard_expires);
-      $('rdp').onclick = () => downloadRdp(g.rdp_host, g.rdp_port);
-      if (g.rdp_sha256) {
-        $('sha256').textContent = g.rdp_sha256;
-        $('sha1').textContent = g.rdp_sha1;
-        $('certnote').hidden = false;
-      }
-      $('granted').hidden = false;
-      go.hidden = true;
-      say('Access is open for your IP address.', 'good');
+      show(await api('login/finish', { 'X-Login-ID': begin.login_id }, assertionJSON(cred)));
     } catch (e) {
       say(explain(e), 'bad');
       go.disabled = false;
@@ -153,8 +197,8 @@ function login() {
     try {
       await api('revoke', { 'X-Revoke-Token': revokeToken });
       $('granted').hidden = true;
-      go.hidden = false;
-      go.disabled = false;
+      ways.hidden = false;
+      go.disabled = !window.PublicKeyCredential;
       say('Access closed.', 'good');
     } catch (e) {
       say(explain(e), 'bad');
@@ -187,11 +231,11 @@ function enroll() {
   });
 }
 
-if (!window.PublicKeyCredential) {
+if (page !== 'enroll') {
+  login();
+} else if (!window.PublicKeyCredential) {
   say('This browser does not support passkeys.', 'bad');
   $('go').disabled = true;
-} else if (page === 'enroll') {
-  enroll();
 } else {
-  login();
+  enroll();
 }

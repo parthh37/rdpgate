@@ -265,6 +265,35 @@ pub fn steps(ui: &mut Ui, labels: &[&str], current: usize) {
     });
 }
 
+/// A QR code, as rows of dark and light modules.
+pub struct Qr {
+    width: usize,
+    dark: Vec<bool>,
+}
+
+impl Qr {
+    pub fn new(text: &str) -> Result<Qr, String> {
+        let code = qrcode::QrCode::new(text.as_bytes()).map_err(|e| e.to_string())?;
+        let dark = code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect();
+        Ok(Qr { width: code.width(), dark })
+    }
+}
+
+/// Draws a QR code black on white, whatever the theme, with a quiet zone.
+pub fn draw_qr(ui: &mut Ui, qr: &Qr, module: f32) {
+    let quiet = 4.0;
+    let side = (qr.width as f32 + 2.0 * quiet) * module;
+    let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 0.0, Color32::WHITE);
+    for (i, dark) in qr.dark.iter().enumerate() {
+        if *dark {
+            let (x, y) = ((i % qr.width) as f32 + quiet, (i / qr.width) as f32 + quiet);
+            p.rect_filled(egui::Rect::from_min_size(rect.min + vec2(x * module, y * module), vec2(module, module)), 0.0, Color32::BLACK);
+        }
+    }
+}
+
 /// The logo (docs/assets/logo.svg): a screen behind a shield with a keyhole.
 pub fn logo(ui: &mut Ui, size: f32) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::hover());

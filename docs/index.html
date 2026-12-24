@@ -417,7 +417,7 @@
 <section id="limits" class="limits">
   <h2>Honest limitations</h2>
   <ul>
-    <li><strong>Shared IP addresses.</strong> While access is open, anyone behind the same public IP (hotel Wi-Fi, office, mobile carrier NAT) can reach the Windows login screen. They still need your Windows password. Close access when you're done; tunnel mode on the roadmap removes this.</li>
+    <li><strong>Shared IP addresses.</strong> While access is open, anyone behind the same public IP (hotel Wi-Fi, office, mobile carrier NAT) can reach the Windows login screen. They still need your Windows password. Close access when you're done, or <a href="guide.html#gateway">go through the server</a>, which opens nothing.</li>
     <li><strong>Not independently audited.</strong> RDP Gate is new. It builds on audited parts (rustls, RustCrypto, webauthn-rs) and passed an internal adversarial review, but has had no third-party audit.</li>
     <li><strong>Nothing is unbreakable.</strong> A compromised Windows PC or a stolen, unlocked laptop with your passphrase and phone defeats any gate. RDP Gate removes the internet-facing attack surface; it doesn't replace updates and good passwords.</li>
     <li><strong>Windows Home</strong> can't accept Remote Desktop connections at all.</li>
@@ -431,9 +431,9 @@
     <div>
       <h3>Next</h3>
       <ul>
-        <li>Tunnel mode: Remote Desktop through the authenticated connection, with no port 3389 forwarding and no shared-IP exposure</li>
         <li>Apple- and Microsoft-signed builds</li>
         <li>Separate the internet-facing process from the part that edits the firewall</li>
+        <li>Invites, Google and Microsoft sign-in, and the gateway in the Android app</li>
       </ul>
     </div>
     <div>

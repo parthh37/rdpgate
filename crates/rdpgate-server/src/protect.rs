@@ -51,6 +51,9 @@ mod tests {
         set_pending(&store, true).unwrap();
 
         let mut g = Grant {
+            user: "owner".into(),
+            tunnel: false,
+            access: Default::default(),
             ip: "81.2.69.160".parse().unwrap(),
             who: "device mac".into(),
             created: 0,

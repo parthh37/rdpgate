@@ -10,7 +10,7 @@ license.workspace = true
 # wgpu draws with Direct3D, which works inside Remote Desktop sessions where
 # OpenGL often doesn't; glow (OpenGL) is the fallback.
 eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "glow", "default_fonts", "accesskit", "clipboard"] }
-qrcode = { version = "0.14.1", default-features = false }
+
 rdpgate-core = { path = "../rdpgate-core" }
 rdpgate-ui = { path = "../rdpgate-ui" }
 rdpgate-server = { path = "../rdpgate-server" }

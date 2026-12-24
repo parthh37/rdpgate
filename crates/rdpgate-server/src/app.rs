@@ -44,6 +44,11 @@ pub struct App {
     pub grants: Arc<Grants>,
     pub logins: Pending<PasskeyAuthentication>,
     pub enrolls: Pending<(String, PasskeyRegistration)>,
+    /// Google, Microsoft…: the services, sign-ins waiting for the browser,
+    /// and browsers that came back and may open access (whose, with what).
+    pub oidc: Arc<crate::oidc::Client>,
+    pub oidc_logins: Pending<crate::oidc::Ticket>,
+    pub oidc_done: Pending<crate::web::Proven>,
     rdp_cert: tokio::sync::Mutex<Option<(RdpCert, Instant)>>,
     conns: Mutex<HashMap<String, u32>>,
     restart: tokio::sync::Notify,
@@ -179,7 +184,12 @@ impl App {
             .with_power(crate::power::for_config(&cfg)),
         );
         let store = Store::new(&cfg.data_dir);
-        let protection_pending = store.load().map(|s| s.protection_pending).unwrap_or(false);
+        let st = store.load();
+        let protection_pending = st.as_ref().is_ok_and(|s| s.protection_pending);
+        if let Ok(st) = &st {
+            // Known before access from before a restart is taken over.
+            grants.set_vpn(crate::wireguard::vpn_addresses(&cfg, st));
+        }
         Ok(Arc::new(App {
             store,
             identity,
@@ -188,6 +198,9 @@ impl App {
             grants,
             logins: Pending::new(16),
             enrolls: Pending::new(4),
+            oidc: Arc::default(),
+            oidc_logins: Pending::new(64),
+            oidc_done: Pending::new(32),
             rdp_cert: tokio::sync::Mutex::new(None),
             conns: Mutex::new(HashMap::new()),
             restart: tokio::sync::Notify::new(),
@@ -403,13 +416,17 @@ pub async fn serve(app: Arc<App>, listeners: Vec<TcpListener>, shutdown: &mut wa
             None
         }
     });
-    let (kept, autos) = match handoff {
-        Some(h) => (app.grants.admissible_grants(h.grants), h.autos),
+    let (kept, autos, sessions) = match handoff {
+        // Access opened in the firewall ends when the gateway takes over.
+        Some(h) if app.cfg.tunnel_only => (vec![], vec![], h.tunnels),
+        Some(h) => (app.grants.admissible_grants(h.grants), h.autos, h.tunnels),
         None => Default::default(),
     };
     let keep: std::collections::HashSet<std::net::IpAddr> = kept.iter().map(|g| g.ip).collect();
     let fw = app.grants.firewall();
     let portal_ports: Vec<u16> = listeners.iter().filter_map(|l| l.local_addr().ok()).map(|a| a.port()).collect();
+    let wireguard_port = app.cfg.wireguard.as_ref().map(|w| w.port);
+    let (real, data) = (app.cfg.firewall == "windows", app.cfg.data_dir.clone());
     let warnings = tokio::task::spawn_blocking(move || {
         let mut w = Vec::new();
         if let Err(e) = fw.revoke_all_except(&keep) {
@@ -418,6 +435,12 @@ pub async fn serve(app: Arc<App>, listeners: Vec<TcpListener>, shutdown: &mut wa
         // The sign-in port must be reachable: (re)create our own allow rule.
         if let Err(e) = fw.ensure_portal(&portal_ports) {
             w.push(format!("could not open the sign-in port in Windows Firewall: {e}"));
+        }
+        if wireguard_port.is_none() && real {
+            crate::wireguard::remove(&data);
+        }
+        if let Err(e) = fw.ensure_wireguard(wireguard_port) {
+            w.push(format!("could not set the WireGuard rule in Windows Firewall: {e}"));
         }
         w.extend(fw.audit());
         w
@@ -433,6 +456,7 @@ pub async fn serve(app: Arc<App>, listeners: Vec<TcpListener>, shutdown: &mut wa
         );
     }
     app.write_warnings(&warnings);
+    app.grants.adopt_sessions(sessions).await;
     let n = app.grants.adopt(kept, autos).await;
     if n > 0 {
         crate::logln!("RESTART {n} address(es) kept the access they had before the restart");
@@ -479,8 +503,13 @@ pub async fn serve(app: Arc<App>, listeners: Vec<TcpListener>, shutdown: &mut wa
                         let Ok(permit) = limit.clone().try_acquire_owned() else { continue };
                         let (app, tls) = (app.clone(), tls.clone());
                         tokio::spawn(async move {
-                            connection(app, tls, tcp, peer).await;
+                            let splice = connection(app, tls, tcp, peer).await;
+                            // Remote Desktop through this server has limits
+                            // of its own; it mustn't use up sign-in's.
                             drop(permit);
+                            if let Some(s) = splice {
+                                s.run().await;
+                            }
                         });
                     }
                     _ = stop.changed() => break,
@@ -531,16 +560,16 @@ pub async fn serve(app: Arc<App>, listeners: Vec<TcpListener>, shutdown: &mut wa
 /// A planned restart: leaves open access in place for the next run. If it
 /// can't be written down, everything closes as on any other stop.
 async fn hand_off(app: &App) {
-    let (grants, autos) = app.grants.hand_off().await;
-    let n = grants.len();
+    let (grants, autos, sessions) = app.grants.hand_off().await;
+    let n = grants.len() + sessions.len();
     if n == 0 {
         crate::logln!("STOP restarting");
         return;
     }
-    let h = crate::handoff::Handoff::new(&app.cfg, grants, autos);
+    let h = crate::handoff::Handoff::new(&app.cfg, grants, autos, sessions);
     let dir = app.cfg.data_dir.clone();
     match tokio::task::spawn_blocking(move || h.save(&dir)).await.unwrap_or_else(|e| Err(e.to_string())) {
-        Ok(()) => crate::logln!("STOP restarting; {n} address(es) keep their access"),
+        Ok(()) => crate::logln!("STOP restarting; {n} signed-in computer(s) keep their access"),
         Err(e) => {
             crate::logln!("ERROR {e}: closing all firewall grants instead");
             app.grants.shutdown().await;
@@ -548,16 +577,18 @@ async fn hand_off(app: &App) {
     }
 }
 
-async fn connection(app: Arc<App>, tls: Arc<Tls>, tcp: TcpStream, peer: SocketAddr) {
+/// Handles one connection. What it returns is a signed-in computer's Remote
+/// Desktop connection, still to be carried.
+async fn connection(app: Arc<App>, tls: Arc<Tls>, tcp: TcpStream, peer: SocketAddr) -> Option<crate::tunnel::Splice> {
     let _ = tcp.set_nodelay(true);
     let src = crate::limiter::source_key(peer.ip());
     if !app.limiter.allowed(&src) {
-        return; // banned sources get silence
+        return None; // banned sources get silence
     }
-    let Some(_slot) = app.take_slot(&src) else { return };
+    let _slot = app.take_slot(&src)?;
     let start = match tokio::time::timeout(HANDSHAKE_TIMEOUT, LazyConfigAcceptor::new(Default::default(), tcp)).await {
         Ok(Ok(s)) => s,
-        _ => return,
+        _ => return None,
     };
     let hello = start.client_hello();
     let wants_gate = hello.alpn().is_some_and(|mut protos| protos.any(|p| p == rdpgate_core::wire::ALPN));
@@ -571,16 +602,17 @@ async fn connection(app: Arc<App>, tls: Arc<Tls>, tcp: TcpStream, peer: SocketAd
         web.clone()
     } else {
         // Scanners get a dropped handshake, not a certificate that names us.
-        return;
+        return None;
     };
     let stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, start.into_stream(config)).await {
         Ok(Ok(s)) => s,
-        _ => return,
+        _ => return None,
     };
     if stream.get_ref().1.alpn_protocol() == Some(rdpgate_core::wire::ALPN) {
-        crate::gate::handle(app.clone(), stream, peer).await;
+        crate::gate::handle(app.clone(), stream, peer).await
     } else {
         crate::web::serve(app.clone(), stream, peer).await;
+        None
     }
 }
 
@@ -611,12 +643,22 @@ async fn watch_firewall(app: Arc<App>, mut shutdown: watch::Receiver<bool>) {
 
 async fn maintain(app: Arc<App>, mut shutdown: watch::Receiver<bool>) {
     let mut t = tokio::time::interval(Duration::from_secs(10));
+    t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut wireguard = crate::wireguard::Keeper::default();
     loop {
         tokio::select! {
             _ = t.tick() => {
                 // Time limits apply without a restart, which would end sessions.
                 if let Ok(c) = Config::load(&app.cfg.data_dir) {
                     app.grants.set_limits(c.grant_duration(), c.max_duration()).await;
+                }
+                match app.state().await {
+                    // Users, computers and their limits may have changed.
+                    Ok(st) => {
+                        app.grants.enforce(|who| st.access_of(who, now())).await;
+                        wireguard.tick(&app, &st).await;
+                    }
+                    Err(e) => crate::logln!("ERROR state: {e}"),
                 }
                 app.grants.tick().await;
                 app.limiter.prune();

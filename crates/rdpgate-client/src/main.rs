@@ -33,6 +33,18 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Join a server with an invite from whoever runs it
+    /// (rdpgate-server user-invite)
+    Join {
+        /// rdpgate-invite:… (asked for if left out)
+        invite: Option<String>,
+        /// Name for this computer, e.g. macbook
+        #[arg(long)]
+        name: Option<String>,
+        /// Invert the QR code for terminals with a light background
+        #[arg(long)]
+        invert: bool,
+    },
     /// Save the server card printed by `rdpgate-server device-add` / `card`
     Card { card: String },
     /// Sign in (passphrase + 6-digit code, or nothing once auto mode
@@ -45,6 +57,18 @@ enum Cmd {
         /// Sign in with passphrase and code even when this computer is remembered
         #[arg(long)]
         with_code: bool,
+        /// Sign in with passphrase and an account instead of a code: google,
+        /// microsoft or another service set up on the server
+        #[arg(long, conflicts_with_all = ["code", "with_code"])]
+        with: Option<String>,
+        /// Connect to this computer (see `rdpgate show`); "this-pc" is the
+        /// server itself. Remembered for next time.
+        #[arg(long)]
+        computer: Option<String>,
+        /// Go through the server ("on") instead of opening its firewall for
+        /// this network ("off", the default). Remembered for next time.
+        #[arg(long, value_parser = on_off)]
+        through_server: Option<bool>,
         /// Keep me signed in: after this sign-in, connect with no passphrase
         /// or code until this computer's hardware changes (`rdpgate forget`
         /// undoes it). Remembered for next time.
@@ -243,19 +267,62 @@ fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime")
 }
 
+/// Asks for a new passphrase, twice unless it comes from a script.
+fn new_passphrase(input: &mut Input) -> client::Result<Zeroizing<String>> {
+    let pass = input.secret(&format!("Choose a passphrase for this computer's key (min {} chars): ", client::MIN_PASSPHRASE))?;
+    if !input.stdin_pass && *input.secret("Repeat it: ")? != *pass {
+        return Err("passphrases do not match".into());
+    }
+    Ok(pass)
+}
+
+fn join(dir: &std::path::Path, input: &mut Input, invite: Option<String>, name: Option<String>, invert: bool) -> client::Result<()> {
+    let invite = match invite {
+        Some(i) => i,
+        None => input.line("Paste the invite: ")?,
+    };
+    // Before asking for anything else.
+    rdpgate_core::wire::Invite::decode(&invite)?;
+    let key = if client::is_set_up(dir) {
+        if let Some(n) = &name {
+            client::rename_device(dir, n)?;
+        }
+        client::unlock(dir, &input.secret("Passphrase: ")?)?
+    } else {
+        let name = match name {
+            Some(n) => n,
+            None => input.line("Name for this computer, e.g. macbook: ")?,
+        };
+        let pass = new_passphrase(input)?;
+        client::create_device(dir, &name, None, &pass, false)?;
+        client::unlock(dir, &pass)?
+    };
+    let j = runtime().block_on(client::join(dir, &key, &invite)).map_err(|e| {
+        if e.contains("another name") { format!("{e} (rdpgate join --name <other name>)") } else { e }
+    })?;
+    println!("\nJoined as {:?}.", j.profile.user);
+    if let (Some(uri), Some(code_key)) = (&j.otpauth, j.code_key()) {
+        use qrcode::render::unicode::Dense1x2;
+        let qr = qrcode::QrCode::new(uri.as_bytes()).map_err(|e| e.to_string())?;
+        let (dark, light) = if invert { (Dense1x2::Dark, Dense1x2::Light) } else { (Dense1x2::Light, Dense1x2::Dark) };
+        println!("\n{}", qr.render::<Dense1x2>().dark_color(dark).light_color(light).quiet_zone(true).build());
+        println!("Scan it with your authenticator app, or type this key:\n\n    {code_key}\n");
+        println!("It isn't shown again, and anyone who has it can make your codes.");
+    }
+    println!("Next: rdpgate connect{}", if j.profile.has_codes() { "" } else { " --with <service>" });
+    for m in j.profile.services() {
+        println!("With {}: rdpgate connect --with {}", m.name, m.id);
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> client::Result<()> {
     rdpgate_core::update::cleanup_previous();
     let dir = cli.dir.unwrap_or_else(client::default_dir);
     let mut input = Input { stdin_pass: cli.passphrase_stdin, lines: std::io::stdin().lock() };
     match cli.cmd {
         Cmd::Init { name, username, force } => {
-            let pass = input.secret(&format!("Choose a passphrase for this computer's key (min {} chars): ", client::MIN_PASSPHRASE))?;
-            if !input.stdin_pass {
-                let again = input.secret("Repeat it: ")?;
-                if *again != *pass {
-                    return Err("passphrases do not match".into());
-                }
-            }
+            let pass = new_passphrase(&mut input)?;
             let id = client::create_device(&dir, &name, username, &pass, force)?;
             println!("\nDevice key created in {}\n", dir.display());
             println!("On the server, run (as Administrator):\n\n    {}\n", id.enroll_command());
@@ -263,21 +330,31 @@ fn run(cli: Cli) -> client::Result<()> {
             println!("\nThen save the server card it prints:  rdpgate card rdpgate-card:...");
             Ok(())
         }
+        Cmd::Join { invite, name, invert } => join(&dir, &mut input, invite, name, invert),
         Cmd::Card { card } => {
             let fp = client::set_card(&dir, &card)?;
             println!("Server card saved. Server key fingerprint: {fp}");
             println!("Check it matches \"Server key\" in rdpgate-server status.");
             Ok(())
         }
-        Cmd::Connect { code, with_code, keep_signed_in, address, no_launch, follow } => {
+        Cmd::Connect { code, with_code, with, computer, through_server, keep_signed_in, address, no_launch, follow } => {
             if keep_signed_in {
                 client::set_keep_signed_in(&dir, true)?;
             }
             let mut cfg = client::load_config(&dir)?;
+            if computer.is_some() || through_server.is_some() {
+                let computer = computer.or(cfg.computer.clone());
+                client::set_route(&dir, computer.as_deref(), through_server.unwrap_or(cfg.through_server))?;
+                cfg = client::load_config(&dir)?;
+                if computer.as_deref().is_some_and(|c| c != cfg.target()) && cfg.profile.is_some() {
+                    let known = cfg.profile.map(|p| p.computers.join(", ")).unwrap_or_default();
+                    return Err(format!("you can't use that computer; yours are: {known}"));
+                }
+            }
             client::card(&cfg)?;
             cfg.connect_override = address;
             let rt = runtime();
-            let remembered = (code.is_none() && !with_code).then(|| client::trust::recall(&dir)).flatten();
+            let remembered = (code.is_none() && !with_code && with.is_none()).then(|| client::trust::recall(&dir)).flatten();
             let (grant, key) = match remembered {
                 Some(r) => {
                     println!("This computer is remembered: connecting without a passphrase or code.");
@@ -286,11 +363,28 @@ fn run(cli: Cli) -> client::Result<()> {
                 None => {
                     let pass = input.secret("Passphrase: ")?;
                     let key = client::unlock(&dir, &pass)?;
-                    let code = match code {
-                        Some(c) => c,
-                        None => input.line("6-digit code: ")?,
+                    // Someone without codes, but with an account somewhere.
+                    let only = cfg.profile.as_ref().filter(|p| !p.has_codes()).and_then(|p| p.services().next()).map(|m| m.id.clone());
+                    let grant = match with.or(only.filter(|_| code.is_none() && !with_code)) {
+                        Some(service) => {
+                            println!("Continue in your browser…");
+                            let show = |url: &str| {
+                                client::browser::open(url).or_else(|e| {
+                                    println!("{e}. Open this address yourself:\n\n    {url}\n");
+                                    Ok(())
+                                })
+                            };
+                            let never = std::sync::atomic::AtomicBool::new(false);
+                            rt.block_on(client::sign_in_with(&dir, &cfg, &key, &service.to_lowercase(), show, &never))?
+                        }
+                        None => {
+                            let code = match code {
+                                Some(c) => c,
+                                None => input.line("6-digit code: ")?,
+                            };
+                            rt.block_on(client::sign_in(&dir, &cfg, &key, &code))?
+                        }
                     };
-                    let grant = rt.block_on(client::sign_in(&dir, &cfg, &key, &code))?;
                     if grant.remembered {
                         println!("You'll stay signed in: next time, rdpgate connect needs no passphrase or code.");
                     } else if let Some(why) = client::not_kept(&grant).filter(|_| cfg.keep_signed_in) {
@@ -299,6 +393,8 @@ fn run(cli: Cli) -> client::Result<()> {
                     (grant, key)
                 }
             };
+            // What signing in taught it (their Windows account).
+            let cfg = client::load_config(&dir).unwrap_or(cfg);
             println!(
                 "Access open for {}: start Remote Desktop within {}. {}",
                 grant.ip,
@@ -326,6 +422,14 @@ fn run(cli: Cli) -> client::Result<()> {
                 {
                     println!("rdpgate updated to {} (takes effect next time).", av.version);
                 }
+            }
+            if let Some(g) = &grant.through {
+                println!("\nRemote Desktop goes through your server by way of this program: keep it running, Ctrl+C ends the connection.");
+                while !g.ended() {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                println!("Access has closed. Run rdpgate connect again when you need it.");
+                return Ok(());
             }
             match grant.auto {
                 _ if !follow => {}
@@ -387,6 +491,14 @@ fn run(cli: Cli) -> client::Result<()> {
             let id = client::identity(&dir)?;
             println!("Version:     {}{}", client::VERSION, if cfg.auto_update { " (auto-update on)" } else { " (auto-update off)" });
             println!("Device:      {}\nFingerprint: {}", id.device, id.fingerprint);
+            if let Some(p) = &cfg.profile {
+                println!("User:        {}", p.user);
+                println!("Signs in by: {}", p.methods.iter().map(|m| format!("{} ({})", m.name, m.id)).collect::<Vec<_>>().join(", "));
+                println!("Computers:   {}  (connects to {})", p.computers.join(", "), cfg.target());
+            }
+            if cfg.through_server {
+                println!("Gateway:     always through the server");
+            }
             let remembered = client::trust::is_remembered(&dir);
             println!("Remembered:  {}\n", if remembered { "yes (signed in: no passphrase or code needed)" } else { "no" });
             match client::card(&cfg) {
