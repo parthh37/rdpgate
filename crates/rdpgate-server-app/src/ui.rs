@@ -1,6 +1,6 @@
 use eframe::egui::{self, Color32, RichText, TextEdit};
 use rdpgate_core::update::Available;
-use rdpgate_ui::{self as theme, MUTED, TEXT, Tone, card, muted, primary, titled_card};
+use rdpgate_ui::{self as theme, MUTED, Qr, TEXT, Tone, card, muted, primary, titled_card};
 use rdpgate_server::admin::{self, DeviceInfo, DnsRecord, Finding, Overview, TotpEnrollment, when};
 use rdpgate_server::beacon::PublicIps;
 use rdpgate_server::service::{self, Status};
@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
+
+mod accounts;
 
 const REFRESH: Duration = Duration::from_secs(3);
 /// Passed to the relaunched window when Direct3D couldn't start.
@@ -68,21 +70,40 @@ fn gap(ui: &mut egui::Ui) {
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Overview,
+    Users,
     Computers,
     Codes,
+    Services,
+    Gateway,
+    WireGuard,
     Network,
     Browser,
     Log,
 }
 
 impl Page {
-    const ALL: [Page; 6] = [Page::Overview, Page::Computers, Page::Codes, Page::Network, Page::Browser, Page::Log];
+    const ALL: [Page; 10] = [
+        Page::Overview,
+        Page::Users,
+        Page::Computers,
+        Page::Codes,
+        Page::Services,
+        Page::Gateway,
+        Page::WireGuard,
+        Page::Network,
+        Page::Browser,
+        Page::Log,
+    ];
 
     fn title(self) -> &'static str {
         match self {
             Page::Overview => "Overview",
+            Page::Users => "Users",
             Page::Computers => "Computers",
             Page::Codes => "6-digit codes",
+            Page::Services => "Sign-in services",
+            Page::Gateway => "Gateway",
+            Page::WireGuard => "WireGuard",
             Page::Network => "Network",
             Page::Browser => "Browser sign-in",
             Page::Log => "Activity log",
@@ -102,6 +123,27 @@ impl Page {
                 for (x, y) in [(-4.0, -4.0), (4.0, -4.0), (-4.0, 4.0), (4.0, 4.0)] {
                     p.rect_stroke(Rect::from_center_size(c + vec2(x, y), vec2(6.0, 6.0)), 1.5, s, StrokeKind::Middle);
                 }
+            }
+            Page::Users => {
+                p.circle_stroke(c + vec2(0.0, -3.5), 3.5, s);
+                p.add(egui::Shape::line(vec![c + vec2(-6.5, 7.0), c + vec2(-4.5, 3.0), c + vec2(4.5, 3.0), c + vec2(6.5, 7.0)], s));
+            }
+            Page::Services => {
+                p.rect_stroke(Rect::from_center_size(c + vec2(3.0, 0.0), vec2(9.0, 14.0)), 1.5, s, StrokeKind::Middle);
+                line(vec2(-8.0, 0.0), vec2(2.0, 0.0));
+                line(vec2(-1.0, -3.0), vec2(2.0, 0.0));
+                line(vec2(-1.0, 3.0), vec2(2.0, 0.0));
+            }
+            Page::Gateway => {
+                for (x, y) in [(-6.0, 0.0), (6.0, -5.0), (6.0, 5.0)] {
+                    p.circle_stroke(c + vec2(x, y), 2.2, s);
+                }
+                line(vec2(-3.8, -0.8), vec2(4.0, -4.2));
+                line(vec2(-3.8, 0.8), vec2(4.0, 4.2));
+            }
+            Page::WireGuard => {
+                let shield = [(0.0, -7.5), (6.5, -5.0), (6.0, 1.5), (0.0, 7.5), (-6.0, 1.5), (-6.5, -5.0)];
+                p.add(egui::Shape::closed_line(shield.iter().map(|(x, y)| c + vec2(*x, *y)).collect(), s));
             }
             Page::Computers => {
                 p.rect_stroke(Rect::from_center_size(c + vec2(0.0, -1.5), vec2(15.0, 10.0)), 2.0, s, StrokeKind::Middle);
@@ -177,7 +219,11 @@ fn tile(ui: &mut egui::Ui, title: &str, tone: Tone, status: &str, detail: &str, 
 enum Confirm {
     RemoveComputer(String),
     RemovePasskey(String),
-    ReplaceCodes,
+    RemoveUser(String),
+    /// A sign-in service: its id and name.
+    RemoveService(String, String),
+    /// Whose.
+    ReplaceCodes(String),
     Protect,
     /// A warning's Fix button, and the warning.
     Fix(rdpgate_server::fix::Fix, String),
@@ -188,6 +234,9 @@ enum Confirm {
 /// manager can take a while).
 enum Done {
     Message(Result<String, String>),
+    ServiceSaved(Result<(), String>),
+    /// A WireGuard computer was added: its name and what it needs.
+    PeerAdded(Result<(String, rdpgate_server::accounts::PeerSetup), String>),
     /// A warning's Fix button ran.
     Fixed(Result<String, String>),
     Router(Vec<String>),
@@ -214,12 +263,6 @@ struct DomainForm {
     check: Option<(bool, Vec<(Finding, String)>)>,
 }
 
-/// The QR code for the authenticator app, as rows of dark/light modules.
-struct Qr {
-    width: usize,
-    dark: Vec<bool>,
-}
-
 struct ServerApp {
     data: PathBuf,
     page: Page,
@@ -229,7 +272,9 @@ struct ServerApp {
     /// Computers may stay signed in when asked to ("Keep me signed in").
     keep_signed_in: bool,
     refreshed: Instant,
+    accounts: accounts::Accounts,
     // Computers
+    add_user: String,
     add_name: String,
     add_key: String,
     added: Option<(String, String)>,
@@ -244,6 +289,7 @@ struct ServerApp {
     limits: Option<(u32, f64)>,
     // Browser sign-in
     passkey_link: Option<(String, i64)>,
+    passkey_user: String,
     domain: Option<DomainForm>,
     // Activity log
     log: String,
@@ -310,6 +356,8 @@ impl ServerApp {
             devices: vec![],
             keep_signed_in: true,
             refreshed: Instant::now(),
+            accounts: Default::default(),
+            add_user: String::new(),
             add_name: String::new(),
             add_key: String::new(),
             added: None,
@@ -320,6 +368,7 @@ impl ServerApp {
             router_lines: vec![],
             limits: None,
             passkey_link: None,
+            passkey_user: String::new(),
             domain,
             log: String::new(),
             update: None,
@@ -341,6 +390,7 @@ impl ServerApp {
         self.overview = admin::overview(&self.data);
         self.devices = admin::devices(&self.data).unwrap_or_default();
         self.keep_signed_in = admin::keep_signed_in(&self.data).unwrap_or(true);
+        self.accounts.refresh(&self.data);
         self.service = service::status();
         if self.page == Page::Log {
             self.log = admin::log_tail(&self.data, 400);
@@ -377,6 +427,9 @@ impl ServerApp {
         self.busy = None;
         match done {
             Done::Message(r) => self.say(r),
+            Done::ServiceSaved(r) => self.service_saved(r),
+            Done::PeerAdded(Ok((name, setup))) => self.accounts.show_peer(name, setup),
+            Done::PeerAdded(Err(e)) => self.say(Err(e)),
             Done::Fixed(r) => {
                 // It didn't work: show the warning again.
                 if r.is_err() {
@@ -462,8 +515,8 @@ impl ServerApp {
             },
             Step {
                 title: "Set up 6-digit codes",
-                detail: "Scan a QR code with an authenticator app on your phone. Every sign-in needs a fresh code.",
-                done: o.totp,
+                detail: "Scan a QR code with an authenticator app on your phone. Or use a Google or other account.",
+                done: o.sign_in_ready,
                 go: Page::Codes,
             },
             Step {
@@ -518,7 +571,7 @@ impl ServerApp {
             self.status = None;
             // Straight to the QR code rather than one more button.
             if p == Page::Codes && !o.totp && self.enrolling.is_none() {
-                self.begin_codes(false);
+                self.begin_codes(None, false);
             }
             if p == Page::Browser && self.domain.is_none() && o.browser_url.is_none() {
                 self.domain =
@@ -543,7 +596,7 @@ impl ServerApp {
         if o.beacon.as_ref().is_none_or(|b| b.error.is_some()) {
             problems.push("your computers can't find this PC");
         }
-        if !o.totp {
+        if !o.sign_in_ready {
             problems.push("6-digit codes aren't set up");
         }
         // Behind carrier-grade NAT, IPv6 is the way in.
@@ -560,7 +613,11 @@ impl ServerApp {
                     if problems.is_empty() {
                         theme::pill(ui, Tone::Good, "Protected");
                         ui.label(RichText::new("Remote Desktop is closed to the internet").heading().strong().color(TEXT));
-                        ui.label(muted("It opens only for an enrolled computer that signs in, and only for that computer's address."));
+                        ui.label(muted(if o.tunnel_only {
+                            "It goes only through this PC's gateway, for enrolled computers that sign in."
+                        } else {
+                            "It opens only for an enrolled computer that signs in, and only for that computer's address."
+                        }));
                     } else {
                         theme::pill(ui, Tone::Warn, "Needs attention");
                         ui.label(RichText::new(format!("{} thing(s) to fix", problems.len())).heading().strong().color(TEXT));
@@ -628,8 +685,11 @@ impl ServerApp {
         });
         ui.add_space(4.0);
         ui.columns(3, |cols| {
-            let (tone, status) = if o.totp { (Tone::Good, "Set up") } else { (Tone::Bad, "Not set up") };
-            let detail = if o.totp { "From any authenticator app." } else { "Nobody can sign in yet." };
+            let (tone, status, detail) = match (o.totp, o.sign_in_ready) {
+                (true, _) => (Tone::Good, "Set up", "From any authenticator app."),
+                (_, true) => (Tone::Neutral, "Not used", "You sign in with an account."),
+                _ => (Tone::Bad, "Not set up", "You can't sign in yet."),
+            };
             if tile(&mut cols[0], "6-DIGIT CODES", tone, status, detail, Some(("6-digit codes…", true))) {
                 go = Some(Page::Codes);
             }
@@ -699,7 +759,7 @@ impl ServerApp {
         }
 
         gap(ui);
-        titled_card(ui, "Open access", Some("Addresses Remote Desktop is open for right now."), |ui| {
+        titled_card(ui, "Open access", Some("Who can use Remote Desktop right now, and from where."), |ui| {
             if o.grants.is_empty() {
                 ui.horizontal(|ui| {
                     theme::dot(ui, Tone::Neutral);
@@ -719,7 +779,8 @@ impl ServerApp {
                             theme::dot(ui, if connected { Tone::Good } else { Tone::Info });
                             ui.monospace(&g.ip);
                         });
-                        ui.label(&g.who);
+                        let who = if o.users > 1 && !g.user.is_empty() { format!("{} ({})", g.user, g.who) } else { g.who.clone() };
+                        ui.label(if g.tunnel { format!("{who}, through this PC") } else { who });
                         ui.label(if connected {
                             "Connected"
                         } else if g.last_connected.is_some() {
@@ -824,6 +885,13 @@ impl ServerApp {
         theme::page_title(ui, "Computers", "Each computer you connect from has its own key. Only enrolled computers can sign in.");
 
         titled_card(ui, "Add a computer", None, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(muted("Easiest: send an invite to paste into the app there."));
+                if ui.link("Users > Invite a computer").clicked() {
+                    self.page = Page::Users;
+                }
+                ui.label(muted("Or by hand:"));
+            });
             ui.label(muted("1. On that computer, install the RDP Gate app and set it up. It shows a key that starts with rdpgate-ed25519: (and a Copy button)."));
             ui.label(muted("2. Paste it below. Pasting the whole \"rdpgate-server device-add …\" line works too."));
             ui.add_space(4.0);
@@ -848,12 +916,13 @@ impl ServerApp {
                     self.add_name = name.to_string();
                 }
             }
+            accounts::user_choice(ui, "add-user", &self.accounts.users, &mut self.add_user);
             let label = theme::field_label(ui, "Name");
             ui.add(TextEdit::singleline(&mut self.add_name).hint_text("e.g. laptop").desired_width(260.0)).labelled_by(label.id);
             ui.add_space(4.0);
             let ready = !self.add_key.trim().is_empty() && !self.add_name.trim().is_empty();
             if ui.add_enabled(ready, primary("Add computer")).clicked() {
-                match admin::add_device(&self.data, &self.add_name, &self.add_key) {
+                match admin::add_device(&self.data, &self.add_name, &self.add_key, Some(&self.add_user)) {
                     Ok(fp) => {
                         self.added = Some((self.add_name.trim().to_string(), fp));
                         self.add_key.clear();
@@ -891,6 +960,9 @@ impl ServerApp {
                     ui.horizontal(|ui| {
                         theme::dot(ui, if d.locked { Tone::Bad } else { Tone::Good });
                         ui.label(RichText::new(&d.name).strong());
+                        if self.accounts.users.len() > 1 {
+                            ui.label(muted(&d.user));
+                        }
                     });
                     ui.monospace(d.fingerprint.get(..14).unwrap_or(&d.fingerprint));
                     ui.label(when(d.last_auth));
@@ -994,8 +1066,11 @@ impl ServerApp {
             let mut confirm = false;
             let mut cancel = false;
             card(ui, |ui| {
+                if self.accounts.users.len() > 1 {
+                    ui.label(RichText::new(format!("Codes for {}", e.user)).strong().size(16.0));
+                }
                 ui.horizontal_top(|ui| {
-                    draw_qr(ui, qr);
+                    theme::draw_qr(ui, qr, 5.0);
                     ui.add_space(12.0);
                     ui.vertical(|ui| {
                         ui.label(RichText::new("1. Scan this with the authenticator app").strong());
@@ -1040,31 +1115,47 @@ impl ServerApp {
             }
             return;
         }
-        card(ui, |ui| {
-            if o.totp {
-                theme::pill(ui, Tone::Good, "Set up");
-                ui.label(muted("Every sign-in from a computer needs a fresh code. Each code works once."));
-                ui.add_space(6.0);
-                if ui.button("Use a new phone…").clicked() {
-                    self.confirm = Some(Confirm::ReplaceCodes);
+        for u in self.accounts.users.clone() {
+            let name = &u.user.name;
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if o.users > 1 {
+                        ui.label(RichText::new(name).strong().size(16.0));
+                    }
+                    match (u.user.totp.is_some(), u.user.logins.is_empty()) {
+                        (true, _) => theme::pill(ui, Tone::Good, "Set up"),
+                        (_, false) => theme::pill(ui, Tone::Neutral, "Not used"),
+                        _ => theme::pill(ui, Tone::Bad, "Not set up"),
+                    };
+                });
+                if u.user.totp.is_some() {
+                    ui.label(muted("Every sign-in from a computer needs a fresh code. Each code works once."));
+                    ui.add_space(6.0);
+                    if ui.button("Use a new phone…").clicked() {
+                        self.confirm = Some(Confirm::ReplaceCodes(name.clone()));
+                    }
+                } else {
+                    ui.label(muted(if !u.user.logins.is_empty() {
+                        "Signs in with an account instead. Codes can be added as a second way in."
+                    } else if u.owner {
+                        "You can't sign in until they are."
+                    } else {
+                        "They get codes on their own computer when they join with an invite."
+                    }));
+                    ui.add_space(6.0);
+                    let label = "Set up 6-digit codes";
+                    if ui.add(if u.user.logins.is_empty() { primary(label) } else { egui::Button::new(label) }).clicked() {
+                        self.begin_codes(Some(name), false);
+                    }
                 }
-            } else {
-                theme::pill(ui, Tone::Bad, "Not set up");
-                ui.label(muted("Nobody can sign in until they are."));
-                ui.add_space(6.0);
-                if ui.add(primary("Set up 6-digit codes")).clicked() {
-                    self.begin_codes(false);
-                }
-            }
-        });
+            });
+            ui.add_space(8.0);
+        }
     }
 
-    fn begin_codes(&mut self, replace: bool) {
-        let r = admin::totp_begin(&self.data, replace).and_then(|e| {
-            let code = qrcode::QrCode::new(e.uri.as_bytes()).map_err(|err| err.to_string())?;
-            let dark = code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect();
-            Ok((e, Qr { width: code.width(), dark }))
-        });
+    /// For `user`, or the owner.
+    fn begin_codes(&mut self, user: Option<&str>, replace: bool) {
+        let r = admin::totp_begin(&self.data, user, replace).and_then(|e| Qr::new(&e.uri).map(|qr| (e, qr)));
         match r {
             Ok(v) => {
                 self.enrolling = Some(v);
@@ -1180,10 +1271,14 @@ impl ServerApp {
 
         gap(ui);
         titled_card(ui, "Router", None, |ui| {
-            ui.label(muted(format!(
-                "Your router must send TCP {} (sign-in) and TCP {} (Remote Desktop) to this PC. Remote Desktop stays closed in Windows Firewall until someone signs in.",
-                o.public_port, o.rdp_public_port
-            )));
+            ui.label(muted(if o.tunnel_only {
+                format!("Your router must send TCP {} (sign-in) to this PC. Remote Desktop goes through it too: don't forward its own port.", o.public_port)
+            } else {
+                format!(
+                    "Your router must send TCP {} (sign-in) and TCP {} (Remote Desktop) to this PC. Remote Desktop stays closed in Windows Firewall until someone signs in.",
+                    o.public_port, o.rdp_public_port
+                )
+            }));
             ui.horizontal(|ui| {
                 theme::pill(ui, if o.behind_nat { Tone::Bad } else { Tone::Neutral }, &o.router);
             });
@@ -1254,7 +1349,8 @@ impl ServerApp {
             egui::Grid::new("passkeys").striped(true).num_columns(4).spacing([24.0, 8.0]).show(ui, |ui| {
                 for p in &o.passkeys {
                     ui.label(RichText::new(&p.name).strong());
-                    ui.label(muted(format!("added {}", when(Some(p.added)))));
+                    let whose = if o.users > 1 { format!("{}, ", p.user) } else { String::new() };
+                    ui.label(muted(format!("{whose}added {}", when(Some(p.added)))));
                     ui.label(muted(format!("last used {}", when(p.last_used))));
                     if ui.button("Remove…").clicked() {
                         self.confirm = Some(Confirm::RemovePasskey(p.name.clone()));
@@ -1263,8 +1359,9 @@ impl ServerApp {
                 }
             });
             ui.add_space(6.0);
+            accounts::user_choice(ui, "passkey-user", &self.accounts.users, &mut self.passkey_user);
             if ui.button("Create a link to add a passkey").clicked() {
-                match admin::passkey_link(&self.data, 15) {
+                match admin::passkey_link(&self.data, Some(&self.passkey_user), 15) {
                     Ok(l) => self.passkey_link = Some(l),
                     Err(e) => self.say(Err(e)),
                 }
@@ -1466,9 +1563,17 @@ impl ServerApp {
     fn confirm_ui(&mut self, ctx: &egui::Context) {
         let Some(c) = &self.confirm else { return };
         let (title, body, action) = match c {
-            Confirm::RemoveComputer(n) => (format!("Remove {n}?"), "It can no longer sign in. Access it has open now closes on its normal schedule.".to_string(), "Remove"),
+            Confirm::RemoveComputer(n) => (format!("Remove {n}?"), "It can no longer sign in, and access it has open closes within seconds.".to_string(), "Remove"),
+            Confirm::RemoveUser(n) => (
+                format!("Remove {n}?"),
+                "Their computers, passkeys and codes are removed too, and access they have open closes within seconds. To keep them out for a while, turn them off instead.".to_string(),
+                "Remove",
+            ),
+            Confirm::RemoveService(_, n) => {
+                (format!("Remove {n}?"), "Nobody can sign in with it any more, and the accounts added for it are removed from every user.".to_string(), "Remove")
+            }
             Confirm::RemovePasskey(n) => (format!("Remove the passkey {n}?"), "It can no longer sign in from a browser.".to_string(), "Remove"),
-            Confirm::ReplaceCodes => (
+            Confirm::ReplaceCodes(_) => (
                 "Use a new phone?".to_string(),
                 "Codes from the current authenticator app stop working once the new one is confirmed.".to_string(),
                 "Continue",
@@ -1524,7 +1629,17 @@ impl ServerApp {
                 self.say(r);
                 self.refresh();
             }
-            Confirm::ReplaceCodes => self.begin_codes(true),
+            Confirm::RemoveUser(n) => {
+                let r = rdpgate_server::accounts::remove_user(&self.data, &n).map(|()| format!("Removed {n}."));
+                self.say(r);
+                self.refresh();
+            }
+            Confirm::RemoveService(id, n) => {
+                let r = rdpgate_server::accounts::remove_provider(&self.data, &id).map(|()| format!("Removed {n}."));
+                self.say(r);
+                self.refresh();
+            }
+            Confirm::ReplaceCodes(user) => self.begin_codes(Some(&user), true),
             Confirm::Protect => {
                 let data = self.data.clone();
                 self.run(ctx, "Closing Remote Desktop to everyone else (this can take a minute)…", move || {
@@ -1545,22 +1660,6 @@ impl ServerApp {
     }
 }
 
-/// Draws the QR code black on white, whatever the theme, with a quiet zone.
-fn draw_qr(ui: &mut egui::Ui, qr: &Qr) {
-    let module = 5.0;
-    let quiet = 4.0;
-    let side = (qr.width as f32 + 2.0 * quiet) * module;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
-    let p = ui.painter_at(rect);
-    p.rect_filled(rect, 0.0, Color32::WHITE);
-    for (i, dark) in qr.dark.iter().enumerate() {
-        if *dark {
-            let (x, y) = ((i % qr.width) as f32 + quiet, (i / qr.width) as f32 + quiet);
-            let min = rect.min + egui::vec2(x * module, y * module);
-            p.rect_filled(egui::Rect::from_min_size(min, egui::vec2(module, module)), 0.0, Color32::BLACK);
-        }
-    }
-}
 
 /// The log with refusals in red and openings in green, so they stand out.
 fn log_job(log: &str) -> egui::text::LayoutJob {
@@ -1599,7 +1698,8 @@ impl eframe::App for ServerApp {
         let nav = egui::Frame::new().fill(theme::BAR).inner_margin(egui::Margin::symmetric(12, 14));
         egui::Panel::left("nav").resizable(false).exact_size(214.0).frame(nav).show(ui, |ui| {
             theme::brand(ui, "RDP Gate Server", "Manage this PC");
-            ui.add_space(18.0);
+            ui.add_space(12.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
             for p in Page::ALL {
                 if nav_item(ui, p, self.page == p) && self.page != p {
                     self.page = p;
@@ -1678,6 +1778,10 @@ impl eframe::App for ServerApp {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 match self.page {
                     Page::Overview => self.overview_ui(ui, &o),
+                    Page::Users => self.users_ui(ui),
+                    Page::Services => self.services_ui(ui),
+                    Page::Gateway => self.gateway_ui(ui, &o),
+                    Page::WireGuard => self.wireguard_ui(ui),
                     Page::Computers => self.computers_ui(ui),
                     Page::Codes => self.codes_ui(ui, &o),
                     Page::Network => self.network_ui(ui, &o),

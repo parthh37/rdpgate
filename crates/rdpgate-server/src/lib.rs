@@ -1,5 +1,6 @@
 //! RDP Gate server agent: the one thing installed on the Windows machine.
 
+pub mod accounts;
 pub mod admin;
 pub mod app;
 pub mod beacon;
@@ -11,10 +12,12 @@ pub mod fix;
 pub mod gate;
 pub mod grants;
 pub mod handoff;
+pub mod hours;
 pub mod identity;
 pub mod limiter;
 pub mod router;
 pub mod log;
+pub mod oidc;
 pub mod power;
 pub mod protect;
 pub mod secure_dir;
@@ -22,8 +25,10 @@ pub mod service;
 pub mod session;
 pub mod state;
 pub mod status;
+pub mod tunnel;
 pub mod updater;
 pub mod web;
+pub mod wireguard;
 
 use std::path::Path;
 use tokio::sync::watch;

@@ -41,6 +41,7 @@
     <li><a href="#access">Signing in and connecting</a></li>
     <li><a href="#android">Android phone or tablet</a></li>
     <li><a href="#browser">Browser sign-in (optional)</a></li>
+    <li><a href="#people">Several people and computers</a></li>
     <li><a href="#operate">Day-to-day operation</a></li>
     <li><a href="#trouble">Troubleshooting</a></li>
   </ol>
@@ -347,12 +348,50 @@ rdpgate lock                    # close access for this network now</code></pre>
 </section>
 
 <!-- ================================================================== -->
+<section id="people">
+  <h2>Several people and computers</h2>
+  <p class="section-lede">All optional, and all in <strong>RDP Gate Server</strong> on the PC. Use any of it on its own.</p>
+
+  <ol class="setup">
+    <li id="invite">
+      <h3>Let someone else in</h3>
+      <ol class="plain">
+        <li>Under <strong>Users</strong>, add them and choose <strong>Invite a computer</strong>. Send them the line it shows, privately. It works once, for 24 hours.</li>
+        <li>In the RDP Gate app on their computer they tick <strong>I have an invite</strong>, paste it and choose a passphrase. If they sign in with 6-digit codes, the app shows a QR code for their own.</li>
+        <li>Under <strong>Edit…</strong> choose which computers they may use, on which days and hours, until when, and for how long at a time. If you turn them off or remove them, access they have open closes within seconds.</li>
+      </ol>
+      <p>In Windows, give each person an account of their own and allow it to use Remote Desktop.</p>
+      <p class="note warn">Windows 10 and 11 let one person at a time use a PC over Remote Desktop: when a second one connects, the first is disconnected. For several people at once, use a PC each (see <a href="#gateway">below</a>), or Windows Server with Remote Desktop Services licences.</p>
+    </li>
+    <li id="services">
+      <h3>Sign in with Google, Microsoft and others</h3>
+      <ol class="plain">
+        <li>Under <strong>Sign-in services</strong>, choose Google, Microsoft, GitHub or another OpenID Connect service. It shows where to register your server and which redirect addresses to enter there.</li>
+        <li>Paste the client ID and client secret you get, and save.</li>
+        <li>Under <strong>Users &gt; Edit…</strong>, add the address each person signs in with. Nobody else gets in.</li>
+      </ol>
+      <p>In the app they type their passphrase and choose <strong>Sign in with Google</strong>, which opens the browser. If the button isn't there yet, <strong>Other ways to sign in</strong> asks the server.</p>
+    </li>
+    <li id="gateway">
+      <h3>Go through the server, and to other computers</h3>
+      <p>Under <strong>Gateway</strong>, list other computers on the PC's network, then give them to people under <strong>Users &gt; Edit…</strong>. They need Remote Desktop on and nothing else installed. In the app, people choose which <strong>Computer</strong> to connect to, and the connection runs through the server.</p>
+      <p>To use the server itself this way too, tick <strong>Always go through the server</strong> in the app, under <em>This computer and server</em>. The firewall then stays closed, so nobody on the same Wi-Fi can reach the Windows sign-in. <strong>Gateway only</strong> on the server makes it the rule for everyone; browsers and the Android app can't sign in then.</p>
+      <p class="note">Keep the app open while you're connected: Remote Desktop runs through it. For computers behind the server, Remote Desktop shows its own certificate warning, because the server can't vouch for them.</p>
+    </li>
+    <li id="wireguard">
+      <h3>WireGuard</h3>
+      <p>Install <a href="https://www.wireguard.com/install/">WireGuard for Windows</a> on the PC, turn it on under <strong>WireGuard</strong>, then add a computer or phone. Scan the QR code in the WireGuard app on a phone, or paste the configuration on a computer. It leads to this PC only. People then sign in as usual through it; for a device marked <strong>Trusted</strong>, Remote Desktop opens as soon as its tunnel is up.</p>
+    </li>
+  </ol>
+</section>
+
+<!-- ================================================================== -->
 <section id="operate">
   <h2>Day-to-day operation</h2>
   <p class="section-lede">Run these on the server in PowerShell as Administrator.</p>
   <table class="spec cmds">
     <tr><th>See what's going on</th><td><code>rdpgate-server status</code>: identity, beacon, router, warnings and every open firewall grant.</td></tr>
-    <tr><th>Add another computer</th><td>Repeat <a href="#client">Part 2</a> on it. Each computer gets its own <code>device-add</code> and key, and they all use the same 6-digit codes. Two computers can't use the <em>same</em> code: if one just signed in, wait for the next code.</td></tr>
+    <tr><th>Add another computer</th><td>Repeat <a href="#client">Part 2</a> on it. Each computer gets its own <code>device-add</code> and key, and all of one person's computers use the same 6-digit codes. For another person's computer, <a href="#invite">invite them</a>. Two computers can't use the <em>same</em> code: if one just signed in, wait for the next code.</td></tr>
     <tr><th>Protection still pending</th><td><code>rdpgate-server protect</code> closes Remote Desktop to everyone who hasn't signed in, now. It asks first if you're connected over Remote Desktop.</td></tr>
     <tr><th>Add or change a domain</th><td><em>RDP Gate Server &gt; Browser sign-in</em>, or <code>rdpgate-server domain-setup</code> (see <a href="#browser">browser sign-in</a>).</td></tr>
     <tr><th>List or remove computers</th><td><code>rdpgate-server device-list</code>, <code>rdpgate-server device-remove macbook</code>. Removing takes effect immediately.</td></tr>

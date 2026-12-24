@@ -1,13 +1,15 @@
-//! The passkey web portal: sign in from any browser (the firewall then opens
-//! for that browser's IP) and enroll new passkeys with a one-time link.
+//! The web portal: sign in from any browser with a passkey, or with Google,
+//! Microsoft or another service (the firewall then opens for that browser's
+//! IP), and enroll new passkeys with a one-time link.
 
 use crate::app::App;
 use crate::config::valid_name;
-use crate::state::{PasskeyEntry, now, token_hash};
+use crate::grants::Grant;
+use crate::state::{PasskeyEntry, THIS_PC, now, token_hash};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
-use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderValue, ORIGIN};
+use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, HeaderValue, LOCATION, ORIGIN, SET_COOKIE};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{Value, json};
@@ -27,6 +29,14 @@ const STYLE_CSS: &str = include_str!("../web/style.css");
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; \
                    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const MAX_BODY: usize = 64 * 1024;
+/// Ties a sign-in with a service to the browser that started it.
+const LOGIN_COOKIE: &str = "__Secure-rdpgate-login";
+
+/// A browser that came back from a sign-in service as this user. It opens
+/// access with one more request, which other sites can't make for it.
+pub struct Proven {
+    user: String,
+}
 
 type Resp = Response<Full<Bytes>>;
 
@@ -98,6 +108,12 @@ async fn route(app: &App, ip: IpAddr, req: Request<Incoming>) -> Resp {
         (&Method::GET, "enroll") => reply(StatusCode::OK, "text/html; charset=utf-8", ENROLL_HTML),
         (&Method::GET, "static/app.js") => reply(StatusCode::OK, "text/javascript; charset=utf-8", APP_JS),
         (&Method::GET, "static/style.css") => reply(StatusCode::OK, "text/css; charset=utf-8", STYLE_CSS),
+        (&Method::GET, "oauth/start") => oauth_start(app, &src, req.uri().query().unwrap_or("")).await,
+        (&Method::GET, "oauth/callback") => {
+            let cookies = req.headers().get(COOKIE).and_then(|v| v.to_str().ok()).unwrap_or("");
+            let mine = cookies.split(';').find_map(|c| c.trim().strip_prefix(LOGIN_COOKIE)?.strip_prefix('=')).unwrap_or("");
+            oauth_callback(app, &src, req.uri().query().unwrap_or(""), mine).await
+        }
         (&Method::POST, api) if api.starts_with("api/") => {
             // A cross-site page cannot forge both of these.
             let origin_ok = req.headers().get(ORIGIN).and_then(|v| v.to_str().ok()) == Some(public_url.as_str());
@@ -114,6 +130,8 @@ async fn route(app: &App, ip: IpAddr, req: Request<Incoming>) -> Resp {
                 Err(_) => return harden(api_error(StatusCode::REQUEST_TIMEOUT, "request timed out")),
             };
             match api.as_str() {
+                "api/methods" => methods(app).await,
+                "api/oauth/finish" => oauth_finish(app, ip, &src, &login_id).await,
                 "api/login/begin" => login_begin(app, &src).await,
                 "api/login/finish" => login_finish(app, ip, &src, &login_id, &body).await,
                 "api/revoke" => revoke(app, &src, &revoke_token).await,
@@ -182,40 +200,178 @@ async fn login_finish(app: &App, ip: IpAddr, src: &str, login_id: &str, body: &[
     };
     let t = now();
     // The passkey must still be enrolled now, not just when sign-in began.
-    let name = app
+    let used = app
         .update_state(move |st| {
             let p = st.passkeys.iter_mut().find(|p| p.passkey.cred_id() == result.cred_id()).ok_or("passkey was removed")?;
             p.passkey.update_credential(&result);
             p.last_used = Some(t);
-            Ok(p.name.clone())
+            Ok((p.name.clone(), p.user.clone()))
         })
         .await;
-    let name = match name {
-        Ok(n) => n,
-        Err(e) => return web_fail(app, src, &format!("login: {e}")),
+    match used {
+        Ok((name, user)) => open(app, ip, src, format!("passkey {name}"), &user).await,
+        Err(e) => web_fail(app, src, &format!("login: {e}")),
+    }
+}
+
+/// Opens access for `user`, who just proved who they are in this browser.
+async fn open(app: &App, ip: IpAddr, src: &str, who: String, user: &str) -> Resp {
+    // From here on it's safe to say what's wrong.
+    let refuse = |why: &str| {
+        crate::logln!("WEB-REJECT src={src} who={who:?} reason={why:?}");
+        let mut why = why.to_string();
+        if let Some(f) = why.get_mut(0..1) {
+            f.make_ascii_uppercase();
+        }
+        api_error(StatusCode::FORBIDDEN, &format!("{why}."))
     };
-    match app.grants.allow(ip, format!("passkey {name}")).await {
+    if app.cfg.tunnel_only {
+        return refuse("this server only lets the RDP Gate app in: a browser can't carry Remote Desktop");
+    }
+    let access = match app.state().await {
+        Ok(st) if !st.user(user).is_some_and(|u| u.may_reach(THIS_PC)) => return refuse("this user may not use this PC"),
+        Ok(st) => match st.access(user, now()) {
+            Ok(a) => a,
+            Err(e) => return refuse(&e),
+        },
+        Err(e) => {
+            crate::logln!("ERROR state: {e}");
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "Server error.");
+        }
+    };
+    match app.grants.allow(ip, who, access).await {
         Ok(g) => {
             app.limiter.reset(src);
-            let cert = app.rdp_cert().await;
-            json_reply(
-                StatusCode::OK,
-                json!({
-                    "ip": ip.to_string(),
-                    "expires": g.expires,
-                    "hard_expires": g.hard_expires,
-                    "rdp_host": app.cfg.public_host,
-                    "rdp_port": app.cfg.rdp_port_for(ip),
-                    "revoke_token": g.revoke_token,
-                    "rdp_sha256": cert.as_ref().map(|c| rdpgate_core::rdp::pretty(&c.sha256)),
-                    "rdp_sha1": cert.as_ref().map(|c| rdpgate_core::rdp::pretty(&c.sha1)),
-                }),
-            )
+            granted(app, ip, g).await
         }
         Err(e) => {
             crate::logln!("ERROR grant {ip}: {e}");
             api_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not open the firewall. See the server log.")
         }
+    }
+}
+
+async fn granted(app: &App, ip: IpAddr, g: Grant) -> Resp {
+    let cert = app.rdp_cert().await;
+    json_reply(
+        StatusCode::OK,
+        json!({
+            "ip": ip.to_string(),
+            "expires": g.expires,
+            "hard_expires": g.hard_expires,
+            "rdp_host": app.cfg.public_host,
+            "rdp_port": app.cfg.rdp_port_for(ip),
+            "revoke_token": g.revoke_token,
+            "rdp_sha256": cert.as_ref().map(|c| rdpgate_core::rdp::pretty(&c.sha256)),
+            "rdp_sha1": cert.as_ref().map(|c| rdpgate_core::rdp::pretty(&c.sha1)),
+        }),
+    )
+}
+
+// ---- sign in with a service --------------------------------------------------
+
+/// The services someone here has an account at, for the sign-in buttons.
+async fn methods(app: &App) -> Resp {
+    match app.state().await {
+        Ok(st) => {
+            let used = |p: &&crate::oidc::Provider| st.users.iter().any(|u| u.logins.iter().any(|l| l.provider == p.id));
+            let services: Vec<Value> = st.providers.iter().filter(used).map(|p| json!({ "id": p.id, "name": p.name })).collect();
+            json_reply(StatusCode::OK, json!({ "passkeys": !st.passkeys.is_empty(), "services": services }))
+        }
+        Err(e) => {
+            crate::logln!("ERROR state: {e}");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "Server error.")
+        }
+    }
+}
+
+fn param(query: &str, name: &str) -> String {
+    url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == name).map(|(_, v)| v.into_owned()).unwrap_or_default()
+}
+
+fn redirect(to: &str, cookie: &str) -> Resp {
+    let mut r = reply(StatusCode::SEE_OTHER, "text/plain; charset=utf-8", "");
+    if let (Ok(to), Ok(cookie)) = (HeaderValue::from_str(to), HeaderValue::from_str(cookie)) {
+        r.headers_mut().insert(LOCATION, to);
+        r.headers_mut().insert(SET_COOKIE, cookie);
+    }
+    r
+}
+
+/// The login cookie, for this portal's `oauth/` pages only. An empty value
+/// removes it.
+fn cookie(app: &App, value: &str) -> String {
+    let age = if value.is_empty() { 0 } else { crate::oidc::LOGIN_SECS };
+    // Lax, so it's there when the service sends the browser back.
+    format!("{LOGIN_COOKIE}={value}; Path={}oauth/; Max-Age={age}; Secure; HttpOnly; SameSite=Lax", app.cfg.portal_path)
+}
+
+/// Back to the sign-in page. The part after # never reaches a server or a log.
+fn back(app: &App, fragment: &str) -> Resp {
+    redirect(&format!("{}#{fragment}", app.cfg.portal_path), &cookie(app, ""))
+}
+
+async fn oauth_start(app: &App, src: &str, query: &str) -> Resp {
+    let id = param(query, "with");
+    let (Some(redirect_to), Ok(Some(provider))) =
+        (app.cfg.portal_url("oauth/callback").filter(|_| app.cfg.web_login), app.state().await.map(|st| st.provider(&id).cloned()))
+    else {
+        return back(app, "failed=service");
+    };
+    let by = rdpgate_core::random_token::<24>();
+    let (oidc, hash) = (app.oidc.clone(), token_hash(&by));
+    match tokio::task::spawn_blocking(move || oidc.begin(&provider, &hash, &redirect_to, None)).await {
+        Ok(Ok((url, ticket))) => {
+            app.oidc_logins.put(ticket.state().to_string(), ticket, crate::oidc::LOGIN_SECS, src);
+            redirect(&url, &cookie(app, &by))
+        }
+        Ok(Err(e)) => {
+            crate::logln!("ERROR sign-in with {id}: {e}");
+            back(app, "failed=service")
+        }
+        Err(_) => back(app, "failed=service"),
+    }
+}
+
+async fn oauth_callback(app: &App, src: &str, query: &str, mine: &str) -> Resp {
+    let (state, code) = (param(query, "state"), param(query, "code"));
+    // Only the browser that started this sign-in may finish it.
+    let Some(ticket) = app.oidc_logins.take(&state).filter(|t| !mine.is_empty() && t.matches(&token_hash(mine), &state)) else {
+        return back(app, "failed=expired");
+    };
+    if code.is_empty() {
+        return back(app, "failed=cancelled");
+    }
+    let Ok(Some(provider)) = app.state().await.map(|st| st.provider(&ticket.provider).cloned()) else {
+        return back(app, "failed=service");
+    };
+    let (oidc, id) = (app.oidc.clone(), provider.id.clone());
+    let account = match tokio::task::spawn_blocking(move || oidc.finish(&provider, &ticket, &code)).await {
+        Ok(Ok(a)) => a,
+        Ok(Err(e)) => {
+            crate::logln!("ERROR sign-in with {id}: {e}");
+            return back(app, "failed=service");
+        }
+        Err(_) => return back(app, "failed=service"),
+    };
+    match app.update_state(move |st| st.claim_login(&id, &account, None)).await {
+        Ok(user) => {
+            let token = rdpgate_core::random_token::<24>();
+            app.oidc_done.put(token.clone(), Proven { user }, 120, src);
+            back(app, &format!("signed-in={token}"))
+        }
+        Err(e) => {
+            let ban = app.limiter.fail(src);
+            crate::logln!("WEB-DENY src={src} reason={e:?} ban={}s", ban.as_secs());
+            back(app, "failed=account")
+        }
+    }
+}
+
+async fn oauth_finish(app: &App, ip: IpAddr, src: &str, token: &str) -> Resp {
+    match app.oidc_done.take(token) {
+        Some(p) => open(app, ip, src, format!("web {}", p.user), &p.user).await,
+        None => web_fail(app, src, "sign-in with a service: unknown or expired"),
     }
 }
 
@@ -241,14 +397,14 @@ async fn enroll_begin(app: &App, src: &str, token: &str, body: &[u8]) -> Resp {
             return api_error(StatusCode::INTERNAL_SERVER_ERROR, "Server error.");
         }
     };
-    if !st.valid_enroll_token(token, now()) {
+    let Some(user) = st.enroll_user(token, now()) else {
         return web_fail(app, src, "enroll: bad or expired token");
-    }
+    };
     if st.passkeys.iter().any(|p| p.name == name) {
         return api_error(StatusCode::CONFLICT, "A passkey with that name already exists.");
     }
     let exclude: Vec<CredentialID> = st.passkeys.iter().map(|p| p.passkey.cred_id().clone()).collect();
-    match webauthn.start_passkey_registration(st.user_id, &st.user_name, &st.user_name, Some(exclude)) {
+    match webauthn.start_passkey_registration(user.id, &user.name, &user.name, Some(exclude)) {
         Ok((options, reg)) => {
             app.enrolls.put(token_hash(token), (name, reg), 300, src);
             json_reply(StatusCode::OK, serde_json::to_value(options).unwrap_or_default())
@@ -277,9 +433,7 @@ async fn enroll_finish(app: &App, src: &str, token: &str, body: &[u8]) -> Resp {
     let saved = app
         .update_state(move |st| {
             let t = now();
-            if !st.valid_enroll_token(&token_owned, t) {
-                return Err("token expired".into());
-            }
+            let user = st.enroll_user(&token_owned, t).ok_or("token expired")?.name.clone();
             if st.passkeys.iter().any(|p| p.name == name2) {
                 return Err("name already exists".into());
             }
@@ -287,7 +441,7 @@ async fn enroll_finish(app: &App, src: &str, token: &str, body: &[u8]) -> Resp {
                 return Err("that authenticator is already enrolled".into());
             }
             st.consume_enroll_token(&token_owned, t);
-            st.passkeys.push(PasskeyEntry { name: name2, added: t, last_used: None, passkey });
+            st.passkeys.push(PasskeyEntry { name: name2, user, added: t, last_used: None, passkey });
             Ok(())
         })
         .await;

@@ -16,6 +16,9 @@ One agent on the Windows PC. A small app on your Mac, PC or Android phone. No st
 Exposing Remote Desktop (TCP 3389) to the internet invites constant password guessing and every future RDP vulnerability. RDP Gate keeps the port **closed** in Windows Firewall. When you sign in, it opens it **for your current IP address only** (over IPv6, your network's /64, since a Mac or PC rotates several addresses there), keeps it open while you're connected, and closes it again when you leave.
 
 - **Signing in** takes this computer's private key **plus** a 6-digit code from any authenticator app. You can optionally also sign in from a browser with a passkey (needs your own domain). Or tick [Keep me signed in](#keep-me-signed-in-sign-in-once-then-just-connect): that computer signs in once, then opens access by itself whenever the app starts, until its hardware changes, and its access follows its IP within seconds.
+- **For one person or several.** Give [each person](#several-people) their own computers, codes, working hours and end date, and let them in with a one-line invite.
+- **Sign in the way you like:** 6-digit codes, or an account at [Google, Microsoft, GitHub or any OpenID Connect service](#sign-in-with-google-microsoft-and-others).
+- **A gateway when you want one.** Remote Desktop can run [through the sign-in connection](#gateway-remote-desktop-through-the-server), with no opening in the firewall at all, and reach other computers on that network too. [WireGuard](#wireguard) works as well.
 - **No static IP, no DNS, no DuckDNS.** The server publishes its address as an **encrypted, signed beacon** in a secret GitHub gist. The gist only ever holds ciphertext, though GitHub (like any website) sees the IP address each update comes from.
 - **Spoof-resistant end to end.** Your computers pin the server's identity key, so a fake server, a hijacked address or a man-in-the-middle on the RDP port is detected *before* anything is sent or Remote Desktop opens. See [Spoofing](#spoofing).
 - **One thing on the server:** `rdpgate-server.exe`, installed by a normal Setup wizard that also hardens RDP and the firewall and runs it as a Windows service.
@@ -71,12 +74,14 @@ What an attacker on the internet has to get past, from the outside in:
 
 ## Limitations (please read)
 
-- **Shared public IPs.** While access is open, anyone behind the same public IP (hotel Wi-Fi, an office, mobile-carrier NAT) can reach the Windows *login screen*. They still need your Windows password. Close access when you're done (button in the app, or `rdpgate lock`). The planned [tunnel mode](ROADMAP.md) removes this.
+- **Shared public IPs.** While access is open, anyone behind the same public IP (hotel Wi-Fi, an office, mobile-carrier NAT) can reach the Windows *login screen*. They still need your Windows password. Close access when you're done (button in the app, or `rdpgate lock`). Going [through the server](#gateway-remote-desktop-through-the-server) avoids this altogether.
+- **One Remote Desktop session at a time on Windows 10 and 11.** That's Windows' own limit, and RDP Gate doesn't change it: when a second person connects to the same PC, the first is disconnected. For several people at once, give them different PCs [behind the gateway](#gateway-remote-desktop-through-the-server), or use Windows Server with Remote Desktop Services licences.
+- **This isn't Microsoft's RD Gateway.** RDP Gate's gateway has its own protocol, so people connect with the RDP Gate app, not by entering a gateway server in Remote Desktop Connection.
 - **Not independently audited.** The building blocks are well reviewed, and RDP Gate has had an internal adversarial review (all findings fixed), but no third-party audit. `webauthn-rs 0.6.1-dev` is a pre-release (pure Rust; 0.5 needs OpenSSL).
 - **Not code-signed by Apple/Microsoft yet.** On macOS, right-click the app and choose **Open** the first time. On Windows, at the SmartScreen prompt choose **More info**, then **Run anyway**. Verify downloads with `SHA256SUMS.txt`. (Updates are signed with RDP Gate's own release key regardless.)
 - **Nothing is unbreakable.** RDP Gate removes the internet-facing attack surface. It can't protect a Windows PC that's already compromised, or a stolen laptop together with your passphrase and phone.
 - **Windows Home** can't host Remote Desktop.
-- **Android.** The Android app doesn't update itself (install new APKs from [Releases](https://github.com/parthh37/rdpgate/releases); your settings and key are kept), and staying signed in on it needs Android 11 or later. On mobile data, the IPv4 address is usually carrier-grade NAT, which RDP Gate refuses because it stands for many people; it works over IPv6 when both your carrier and your home connection have it, or over Wi-Fi.
+- **Android** signs in with passphrase and 6-digit code (then, when it stays signed in, with your fingerprint, face or screen lock): no invites, no Google or Microsoft, and no gateway yet (it can't sign in to a server that is gateway only). WireGuard's own Android app works alongside it. Staying signed in needs Android 11 or later, and the app doesn't update itself: install new APKs from [Releases](https://github.com/parthh37/rdpgate/releases) (your settings and key are kept). On mobile data, the IPv4 address is usually carrier-grade NAT, which RDP Gate refuses because it stands for many people; it works over IPv6 when both your carrier and your home connection have it, or over Wi-Fi.
 - **Sleep.** A sleeping PC can't answer, and nothing on the internet can wake it. Setup turns off sleep on mains power for desktops (not laptops), and the service keeps the PC awake from sign-in until access closes. Choosing Sleep, closing a laptop lid or a flat battery still put it to sleep.
 
 ## Setup
@@ -175,6 +180,59 @@ How it's tied to the computer: the app keeps the unlocked device key and the ser
 
 **The trade-off:** a remembered computer skips both the passphrase and the 6-digit code. Anyone who can use your account on it can open Remote Desktop's login screen (they still need your Windows password). Stay signed in only on computers you keep locked, and forget a lost one on the server. On Android a remembered phone still needs your fingerprint, face or screen lock each time. Remembering is supported in the Mac, Windows and Android (11 or later) apps; the CLI on Linux keeps asking for passphrase and code.
 
+### Several people
+
+You, who set the server up, are its **owner**. To let someone else in, open **RDP Gate Server → Users**, add them and choose **Invite a computer**. Send them the line it shows (`rdpgate-invite:…`), privately. In the RDP Gate app on their computer they tick **I have an invite**, paste it and choose a passphrase. That's all: the invite brings the server card and enrolls the computer, and shows them a QR code for their own 6-digit codes unless you gave them another way to sign in. An invite works once, for 24 hours.
+
+Under **Edit…** you decide, for each person:
+
+- which accounts they [sign in with](#sign-in-with-google-microsoft-and-others);
+- which computers they may use: this PC, and [others behind it](#gateway-remote-desktop-through-the-server);
+- on which **days and hours** (this PC's time), until which **date**, and for how long at a time;
+- the Windows account their app fills in.
+
+**Turn off** or **Remove** someone, take a computer away or let their hours run out, and access they have open closes within seconds.
+
+RDP Gate only opens the way to Windows. Each person still needs a **Windows account** of their own that is allowed to use Remote Desktop, and Windows 10 and 11 let one person at a time use a PC that way (see [Limitations](#limitations-please-read)). Everyone who may manage RDP Gate is an administrator of this PC; the people you add here can only sign in.
+
+```text
+rdpgate-server user-add maria
+rdpgate-server user-invite maria
+rdpgate-server user-limits maria --hours "mon-fri 08:00-18:00" --until 2027-01-31 --max-hours 4
+```
+
+### Sign in with Google, Microsoft and others
+
+People can sign in with an account they already have instead of a 6-digit code: Google, Microsoft, GitHub, or any service that speaks OpenID Connect (Keycloak, Authentik, Okta and so on). The app opens the browser, they sign in there, and access opens. The app still asks for their passphrase, because the computer's own key is always needed too.
+
+1. Open **RDP Gate Server → Sign-in services** and choose one. It shows where to register your server with that service and the exact redirect addresses to enter. It's free with Google, Microsoft and GitHub, and the client ID and secret you get are yours: nothing goes through us.
+2. Paste the client ID and secret. RDP Gate checks the service before it saves them.
+3. Under **Users → Edit…**, add the address each person signs in with. Nobody else gets in, whatever account they have.
+
+The first time someone signs in, their account's permanent ID is stored with their address, so somebody who gets hold of the address later isn't let in. For Microsoft work or school accounts, enter your organisation's tenant.
+
+Services also appear on the [browser sign-in page](#optional-browser-sign-in-with-a-passkey) if you have one. On the command line: `rdpgate-server provider-set google` explains the steps, `rdpgate-server user-login maria google maria@example.com` adds an address, and `rdpgate connect --with google` signs in.
+
+### Gateway: Remote Desktop through the server
+
+Normally RDP Gate opens the Remote Desktop port for your address. It can also carry Remote Desktop **inside its own signed-in connection**:
+
+- **Always go through the server** (in the app, under *This computer and server*, or `rdpgate connect --through-server on`): no opening is made in the firewall for you, so nobody who shares your public IP can reach the Windows sign-in, and it works on networks that block port 3389.
+- **Other computers.** Under **RDP Gate Server → Gateway**, list computers on the server's network by name or address, and give them to people under **Users**. They pick one in the app. Nothing needs installing on those computers: they need Remote Desktop on, and to accept it from the server.
+- **Gateway only** (same page, or `rdpgate-server tunnel-only on`) makes this the only way in: the firewall never opens to anyone and the Remote Desktop port needs no forwarding. Browser sign-in and the Android app don't work then.
+
+Keep the RDP Gate app open while you're connected, because Remote Desktop runs through it. It listens on an address only your own computer can reach (`127.0.0.1`), but any program running on your computer can use it while access is open, just as with a VPN. The app checks the Remote Desktop certificate of the server itself. It can't vouch for the computers behind it, so Remote Desktop shows its own certificate warning there, and a saved Windows password isn't filled in.
+
+### WireGuard
+
+If you'd rather use a VPN, RDP Gate can run one with [WireGuard](https://www.wireguard.com/), which must be installed on the server (RDP Gate never downloads it for you). Turn it on under **RDP Gate Server → WireGuard**, then add a computer or phone: you get a QR code for a phone and a configuration to paste on a computer, shown once.
+
+- The tunnel leads to **this PC only**, not to the rest of your network or the internet.
+- By default it only replaces the way there: people sign in as usual, inside the tunnel.
+- Mark a device **Trusted** and Remote Desktop opens for it whenever its tunnel is up, with no other sign-in. Anyone holding that device then gets as far as the Windows sign-in.
+
+It uses UDP port 51820 (you can change it), which is forwarded on your router automatically where UPnP works. If your public address changes, enter a domain name for the server there, because WireGuard doesn't read the beacon.
+
 ### Remote Desktop settings and your Windows password
 
 Open **Remote Desktop settings** below the sign-in card. Changes are saved straight away (in `config.json`, with the server card) and apply every time RDP Gate opens Remote Desktop, including **Open Remote Desktop** while access is open. They are the options Remote Desktop Connection shows under *Show Options*:
@@ -237,8 +295,12 @@ Everything here is also in the **RDP Gate Server** window (Start menu, and a des
 | Page | What you can do |
 |---|---|
 | Overview | Whether the service is running (Start / Restart), whether Remote Desktop is closed to others (and close it now if it's still pending), the beacon, the router, open access, updates |
+| Users | Add people, invite their computers, choose their accounts, computers, hours and end date, turn them off or remove them |
 | Computers | Add a computer (paste its key), copy the server card, see last sign-ins, unlock or remove a computer |
-| 6-digit codes | Set them up or move them to a new phone: a QR code to scan, then confirm a code |
+| 6-digit codes | Set them up or move them to a new phone, for each person: a QR code to scan, then confirm a code |
+| Sign-in services | Set up Google, Microsoft, GitHub or another OpenID Connect service |
+| Gateway | Other computers reachable through this PC, and gateway only |
+| WireGuard | Turn it on, add computers and phones, see which are connected |
 | Network | The GitHub token for the beacon, sign-in from your home network, forwarding the router ports |
 | Browser sign-in | The guided domain setup, passkeys, one-time links to add a passkey |
 | Activity log | Sign-ins, refusals, firewall openings and closings, beacon and update activity |
@@ -255,6 +317,15 @@ rdpgate-server device-auto NAME on|off # auto mode: remember that computer, foll
 rdpgate-server device-forget NAME      # sign a remembered computer out: passphrase and code again
 rdpgate-server keep-signed-in on|off   # let computers stay signed in when they ask (off forgets them)
 rdpgate-server passkey-list | passkey-remove NAME
+rdpgate-server user-list | user-add NAME | user-remove NAME | user-disable NAME | user-enable NAME
+rdpgate-server user-invite NAME        # one line that lets a new computer in, once (--hours, --cancel)
+rdpgate-server user-limits NAME        # --hours "mon-fri 08:00-18:00" --until 2027-01-31 --max-hours 4
+rdpgate-server user-computers NAME this-pc office   # which computers they may use
+rdpgate-server user-login NAME google someone@example.com   # an account they sign in with
+rdpgate-server provider-set google     # sign-in services: what to register, then --client-id
+rdpgate-server computer-add office 192.168.1.20     # a computer behind this one
+rdpgate-server tunnel-only on|off      # everyone goes through this PC; the firewall never opens
+rdpgate-server wireguard on|off        # then wireguard-add NAME, wireguard-list, wireguard-remove NAME
 rdpgate-server beacon-setup            # new token or gist
 rdpgate-server domain-setup            # browser sign-in with your domain (guided); --remove to turn off
 rdpgate-server protect                 # close Remote Desktop to non-signed-in addresses now (if pending)
@@ -279,6 +350,8 @@ Settings live in `C:\ProgramData\RDPGate\config.json`; restart the service after
 | `allow_private_sources` | false | Grant LAN / carrier-NAT source addresses, and publish this PC's LAN address in the beacon (`rdpgate-server lan on` or `off`) |
 | `grant_minutes` | 10 | Time to start a session after signing in. Also in **RDP Gate Server → Overview → Time limits**; changes apply within seconds, no restart |
 | `max_hours` | 12 | Longest session: a connected session stays open until this cap (up to 168). Changing it also moves the cap of sessions already open |
+| `tunnel_only` | false | Gateway only (`rdpgate-server tunnel-only on`) |
+| `wireguard` | — | WireGuard's port, network and private key, set by `rdpgate-server wireguard on` |
 | `keep_awake` | true | Keep the PC from sleeping while a grant is open (`powercfg /requests` shows it) |
 | `desktop_login` / `web_login` | true / false | Turn either sign-in method on or off (`web_login` needs `public_host` and `tls`) |
 | `public_host`, `tls` | — | Domain, and `{ "cert_file": …, "key_file": … }` (PEM) for browser sign-in. Renewed files are picked up within an hour |
@@ -292,6 +365,9 @@ Uninstall: `& "C:\Program Files\RDPGate\uninstall-server.ps1"` (add `-RemoveData
 - **"answered but is NOT your server"**: something other than your server answered at that address. If the server was reinstalled (new identity), paste the new server card. Otherwise, treat it as a spoofing attempt.
 - **"The server refused this computer"**: the device isn't enrolled, or your IP is temporarily blocked after repeated failures.
 - **"this computer is locked after too many wrong codes"**: run `rdpgate-server device-unlock NAME` on the server.
+- **"Another sign-in is waiting for the browser, or another program uses port 47480"**: the browser comes back to the app on that port. Finish or cancel the other sign-in, or close the program using it.
+- **Google, Microsoft or GitHub says the redirect address is wrong**: it must be exactly `http://localhost:47480/callback` in that service's settings (and the second address RDP Gate shows, for browser sign-in).
+- **A computer behind the server doesn't answer**: check Remote Desktop is on there and that its firewall accepts it from the server. `rdpgate.log` on the server says what it tried.
 - **"is not a public address"**: you signed in from your own network. Either test from outside, or run `rdpgate-server lan on`.
 - **Can't reach the server from outside**: run `rdpgate-server router`. It re-applies the router forwards and tells you if UPnP is off or the ISP uses carrier-grade NAT.
 - **"Port 47443 is already used by …" during Setup**: another program holds the port. Stop it, or run the script with `-ListenPort 8443` and forward the router's 47443 to 8443. RDP Gate never uses ports 80 or 443, so it can share a PC and router with a web server or VPN.
@@ -310,7 +386,7 @@ cargo build --release -p rdpgate-server -p rdpgate-client -p rdpgate-app
 | Crate | |
 |---|---|
 | `crates/rdpgate-core` | Wire protocol (Ed25519 + TLS channel binding), beacon & server card, RDP certificate probe, TOTP, encrypted key file |
-| `crates/rdpgate-server` | The Windows agent: TLS, beacon publisher, passkey portal, firewall grants, service |
+| `crates/rdpgate-server` | The Windows agent: TLS, beacon publisher, users, sign-in services, passkey portal, firewall grants, gateway, WireGuard, service |
 | `crates/rdpgate-client` | Client library and the `rdpgate` command-line tool |
 | `crates/rdpgate-app` | The desktop app (egui) for macOS and Windows |
 | `crates/rdpgate-android` | The client library for the Android app (JNI) |
@@ -320,7 +396,7 @@ cargo build --release -p rdpgate-server -p rdpgate-client -p rdpgate-app
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md). Next up: **tunnel mode** (RDP through the authenticated connection, with no port 3389 forwarding and no shared-IP exposure), signed builds, and privilege separation.
+See [ROADMAP.md](ROADMAP.md). Next up: signed builds, privilege separation, and invites and other sign-ins on Android.
 
 ## Security
 

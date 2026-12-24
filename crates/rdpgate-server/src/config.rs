@@ -89,6 +89,17 @@ pub struct Config {
     /// Where the encrypted, signed IP beacon is published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beacon: Option<BeaconConfig>,
+    /// Gateway only: Remote Desktop goes through the sign-in port, never
+    /// through a firewall opening, and its port isn't forwarded.
+    #[serde(default)]
+    pub tunnel_only: bool,
+    /// This PC as a WireGuard server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard: Option<crate::wireguard::WireGuardConfig>,
+    /// The same while it's turned off: its key is in every computer's
+    /// configuration, so it has to be there when it's turned on again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard_off: Option<crate::wireguard::WireGuardConfig>,
 
     #[serde(skip)]
     pub data_dir: PathBuf,
@@ -188,6 +199,9 @@ impl Config {
             auto_update: true,
             update_prereleases: true,
             beacon: None,
+            tunnel_only: false,
+            wireguard: None,
+            wireguard_off: None,
             data_dir: PathBuf::new(),
         }
     }
@@ -303,6 +317,9 @@ impl Config {
         }
         if self.firewall != "windows" && self.firewall != "dry-run" {
             return Err("firewall must be \"windows\" or \"dry-run\"".into());
+        }
+        if let Some(w) = &self.wireguard {
+            w.validate()?;
         }
         if let Some(b) = &self.beacon
             && (!rdpgate_core::beacon::valid_gist_id(&b.gist_id) || b.token.trim().is_empty())

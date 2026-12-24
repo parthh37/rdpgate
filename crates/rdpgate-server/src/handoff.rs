@@ -64,6 +64,9 @@ pub struct Handoff {
     pub allow_udp: bool,
     pub grants: Vec<KeptGrant>,
     pub autos: Vec<KeptAuto>,
+    /// Sessions through the server (`revoke_token` is their token's hash).
+    #[serde(default)]
+    pub tunnels: Vec<KeptGrant>,
 }
 
 fn system_now() -> i64 {
@@ -75,7 +78,7 @@ fn path(dir: &Path) -> PathBuf {
 }
 
 impl Handoff {
-    pub fn new(cfg: &Config, grants: Vec<KeptGrant>, autos: Vec<KeptAuto>) -> Self {
+    pub fn new(cfg: &Config, grants: Vec<KeptGrant>, autos: Vec<KeptAuto>, tunnels: Vec<KeptGrant>) -> Self {
         Handoff {
             v: VERSION,
             written: system_now(),
@@ -85,6 +88,7 @@ impl Handoff {
             allow_udp: cfg.allow_udp,
             grants,
             autos,
+            tunnels,
         }
     }
 
@@ -160,7 +164,7 @@ mod tests {
             last_connected: Some(2),
             revoke_token: "t".into(),
         };
-        Handoff::new(cfg, vec![g], vec![])
+        Handoff::new(cfg, vec![g], vec![], vec![])
     }
 
     #[test]

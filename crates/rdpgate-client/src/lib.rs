@@ -21,21 +21,52 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
+pub mod browser;
+pub mod gateway;
 pub mod settings;
 pub mod trust;
 pub mod winpass;
 
+pub use gateway::{Gateway, THIS_PC};
 pub use settings::RdpSettings;
+pub use wire::Method;
 
 pub type Result<T> = std::result::Result<T, String>;
 
 pub const MIN_PASSPHRASE: usize = 10;
 const NET_TIMEOUT: Duration = Duration::from_secs(12);
+/// Signing in with Google and others: the server asks them first.
+const SERVICE_TIMEOUT: Duration = Duration::from_secs(45);
 /// Connecting on the home network is near-instant when it works at all.
 const LAN_TIMEOUT: Duration = Duration::from_secs(3);
 /// IPv6 is tried before IPv4 when the server has both. Where it works the
 /// handshake is quick; where a router silently drops it, don't wait long.
 const IPV6_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What the server last said about who uses this computer. Only for showing
+/// the right choices: the server decides every time.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Profile {
+    pub user: String,
+    /// How they can sign in: [`Method::id`] "totp" is the 6-digit code.
+    #[serde(default)]
+    pub methods: Vec<Method>,
+    /// The computers they may use, [`THIS_PC`] being the server itself.
+    #[serde(default)]
+    pub computers: Vec<String>,
+}
+
+impl Profile {
+    /// Google, Microsoft and others.
+    pub fn services(&self) -> impl Iterator<Item = &Method> {
+        self.methods.iter().filter(|m| m.id != "totp")
+    }
+
+    /// Whether to ask for a 6-digit code (also when nothing is known yet).
+    pub fn has_codes(&self) -> bool {
+        self.methods.is_empty() || self.methods.iter().any(|m| m.id == "totp")
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientConfig {
@@ -69,6 +100,15 @@ pub struct ClientConfig {
     /// time ([`trust`]).
     #[serde(default)]
     pub keep_signed_in: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Profile>,
+    /// Go through the server ([`gateway`]) rather than have it open its
+    /// firewall for this network.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub through_server: bool,
+    /// Which of [`Profile::computers`] to connect to; the first without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer: Option<String>,
     /// Remote Desktop settings, written into the connection file at every launch.
     #[serde(default, deserialize_with = "settings::lenient")]
     pub rdp: RdpSettings,
@@ -79,6 +119,20 @@ pub struct ClientConfig {
     /// which keeps what it remembers itself (behind the phone's Keystore).
     #[serde(skip)]
     pub hw_override: Option<String>,
+}
+
+impl ClientConfig {
+    /// The computer to connect to.
+    pub fn target(&self) -> &str {
+        let list = self.profile.as_ref().map(|p| p.computers.as_slice()).unwrap_or_default();
+        let wanted = self.computer.as_deref().filter(|c| list.iter().any(|l| l == c));
+        wanted.or(list.first().map(String::as_str)).unwrap_or(THIS_PC)
+    }
+
+    /// Only the server itself can be reached through its firewall.
+    fn goes_through(&self) -> bool {
+        self.through_server || self.target() != THIS_PC
+    }
 }
 
 fn yes() -> bool {
@@ -122,6 +176,14 @@ pub fn set_keep_signed_in(dir: &Path, on: bool) -> Result<()> {
         save_config(dir, &cfg)?;
     }
     Ok(())
+}
+
+/// Which computer to connect to, and whether to go through the server even
+/// when its firewall could be opened instead.
+pub fn set_route(dir: &Path, computer: Option<&str>, through_server: bool) -> Result<()> {
+    let mut cfg = load_config(dir)?;
+    (cfg.computer, cfg.through_server) = (computer.map(str::to_string), through_server);
+    save_config(dir, &cfg)
 }
 
 pub fn set_rdp_settings(dir: &Path, rdp: &RdpSettings) -> Result<()> {
@@ -236,6 +298,9 @@ pub fn create_device(dir: &Path, device: &str, rdp_username: Option<String>, pas
         auto_update: true,
         last_update_check: 0,
         keep_signed_in: false,
+        profile: None,
+        through_server: false,
+        computer: None,
         rdp: RdpSettings::default(),
         connect_override: None,
         hw_override: None,
@@ -261,6 +326,7 @@ pub fn set_card(dir: &Path, text: &str) -> Result<String> {
         cfg.last_known = None;
         cfg.last_known_rdp_port = None;
         cfg.beacon_ts = 0;
+        (cfg.profile, cfg.computer) = (None, None);
     }
     cfg.card = Some(card.encode());
     save_config(dir, &cfg)?;
@@ -303,11 +369,29 @@ pub struct Grant {
     /// The token and key are now sealed on this computer, so next time it
     /// connects without a passphrase or code ([`trust::recall`]).
     pub remembered: bool,
+    /// Remote Desktop goes through the server, by way of this computer.
+    pub through: Option<Arc<Gateway>>,
 }
 
 impl Grant {
+    /// Where the Remote Desktop app connects.
     pub fn rdp_target(&self) -> SocketAddr {
-        SocketAddr::new(self.server_addr.ip(), self.rdp_port)
+        match &self.through {
+            Some(g) => g.addr,
+            None => SocketAddr::new(self.server_addr.ip(), self.rdp_port),
+        }
+    }
+
+    /// The computer it leads to, when that isn't the server itself.
+    pub fn other_computer(&self) -> Option<&str> {
+        self.through.as_ref().map(|g| g.computer.as_str()).filter(|c| *c != THIS_PC)
+    }
+
+    /// The same access to another computer behind the server, without
+    /// signing in again. Only when going through the server.
+    pub fn to_computer(&self, computer: &str) -> Result<Grant> {
+        let g = self.through.as_ref().ok_or("sign in again to use another computer")?;
+        Ok(Grant { through: Some(g.to(computer)?), ..self.clone() })
     }
 
     /// "Access stays open while you're connected, for up to 12 h."
@@ -361,6 +445,17 @@ fn is_local_network(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Whether this computer is on the server's WireGuard network, whose
+/// address there is `server`: it would send from an address next to it.
+fn in_tunnel_with(server: IpAddr) -> bool {
+    let IpAddr::V4(s) = server else { return false };
+    let from = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|u| {
+        u.connect((s, 9))?; // picks a route; sends nothing
+        u.local_addr()
+    });
+    matches!(from.map(|a| a.ip()), Ok(IpAddr::V4(me)) if me != s && me.octets()[..3] == s.octets()[..3])
+}
+
 /// The order to try a server's public addresses in: the one that worked
 /// last time, then IPv6 (it reaches networks whose IPv4 is shared, behind
 /// carrier-grade NAT), then IPv4. No address twice.
@@ -399,7 +494,10 @@ async fn resolve(src: Source, cfg: &ClientConfig, card: &Card, notes: &mut Vec<S
                 Ok(loc) => {
                     *newest = Some(loc.ts);
                     // At home, straight to the server; elsewhere that fails fast.
-                    let lan = loc.lan.map(|l| Target { addr: SocketAddr::new(l.ip, l.port), rdp_port: Some(l.rdp_port) });
+                    let own = |l: beacon::LanLocation| Target { addr: SocketAddr::new(l.ip, l.port), rdp_port: Some(l.rdp_port) };
+                    let lan = loc.lan.map(own);
+                    // Through WireGuard first, when its tunnel is up.
+                    let wg = loc.wg.filter(|w| in_tunnel_with(w.ip)).map(own);
                     let ip6 = loc.ip6.map(IpAddr::V6);
                     let public = public_order(ip6.into_iter().chain([loc.ip]).collect(), cfg.last_known);
                     let target = |ip| {
@@ -410,7 +508,7 @@ async fn resolve(src: Source, cfg: &ClientConfig, card: &Card, notes: &mut Vec<S
                             Target::at(SocketAddr::new(ip, loc.port))
                         }
                     };
-                    lan.into_iter().chain(public.into_iter().map(target)).collect()
+                    wg.into_iter().chain(lan).chain(public.into_iter().map(target)).collect()
                 }
                 Err(e) => {
                     notes.push(e);
@@ -473,8 +571,12 @@ async fn open_verified(addr: SocketAddr, card: &Card) -> std::result::Result<(Tl
 
 /// Sends one signed request on a verified connection and reads the reply.
 async fn request(tls: &mut TlsStream<TcpStream>, binding: &[u8], key: &SigningKey, p: Payload) -> Result<Response> {
-    let req = wire::sign(key, binding, &p);
-    tokio::time::timeout(NET_TIMEOUT, async {
+    let mut req = wire::sign(key, binding, &p);
+    if p.op == wire::OP_JOIN {
+        req.key = Some(wire::encode_public_key(&key.verifying_key()));
+    }
+    let services = [wire::OP_OIDC_BEGIN, wire::OP_OIDC].contains(&p.op.as_str());
+    tokio::time::timeout(if services { SERVICE_TIMEOUT } else { NET_TIMEOUT }, async {
         wire::write_frame(tls, &req).await?;
         wire::read_frame(tls).await
     })
@@ -487,6 +589,20 @@ async fn request(tls: &mut TlsStream<TcpStream>, binding: &[u8], key: &SigningKe
 /// with this device and the time). Also returns the server's other
 /// addresses from the same source, not tried yet.
 async fn exchange(dir: &Path, cfg: &ClientConfig, key: &SigningKey, p: Payload) -> Result<(Response, Target, Vec<Target>)> {
+    let c = connect_stream(dir, cfg, key, p).await?;
+    Ok((c.resp, c.target, c.rest))
+}
+
+/// A verified connection after its one request and answer.
+pub(crate) struct Connection {
+    pub tls: TlsStream<TcpStream>,
+    pub resp: Response,
+    target: Target,
+    rest: Vec<Target>,
+}
+
+/// [`exchange`], keeping the connection.
+pub(crate) async fn connect_stream(dir: &Path, cfg: &ClientConfig, key: &SigningKey, p: Payload) -> Result<Connection> {
     let card = card(cfg)?;
     let mut notes = Vec::new();
     let mut newest_beacon = None;
@@ -516,19 +632,18 @@ async fn exchange(dir: &Path, cfg: &ClientConfig, key: &SigningKey, p: Payload) 
             let resp = request(&mut tls, &binding, key, p).await?;
 
             // Remember where the server proved itself, and the newest beacon.
-            let mut updated = cfg.clone();
-            updated.last_known = Some(addr);
-            updated.last_known_rdp_port = target.rdp_port;
-            updated.beacon_ts = updated.beacon_ts.max(newest_beacon.unwrap_or(0));
-            updated.connect_override = None;
-            // Auto mode asks every few seconds: only write what changed.
-            let same = (cfg.last_known, cfg.last_known_rdp_port, cfg.beacon_ts)
-                == (updated.last_known, updated.last_known_rdp_port, updated.beacon_ts);
-            if !same {
-                let _ = save_config(dir, &updated);
+            // Read again first: settings may have changed since `cfg` was.
+            if let Ok(mut now) = load_config(dir) {
+                let was = (now.last_known, now.last_known_rdp_port, now.beacon_ts);
+                let new = (Some(addr), target.rdp_port, now.beacon_ts.max(newest_beacon.unwrap_or(0)));
+                // Auto mode asks every few seconds: only write what changed.
+                if was != new {
+                    (now.last_known, now.last_known_rdp_port, now.beacon_ts) = new;
+                    let _ = save_config(dir, &now);
+                }
             }
             let rest = targets[i + 1..].iter().filter(|t| !tried.contains(&t.addr)).copied().collect();
-            return Ok((resp, target, rest));
+            return Ok(Connection { tls, resp, target, rest });
         }
     }
     if tried.is_empty() {
@@ -548,12 +663,15 @@ async fn exchange(dir: &Path, cfg: &ClientConfig, key: &SigningKey, p: Payload) 
 }
 
 /// Server text is shown to people; strip anything that could drive a terminal.
-fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(300).collect()
 }
 
 fn explain(resp: &Response) -> String {
     match resp.error.as_deref().map(clean).as_deref() {
+        Some(e) if e.starts_with(wire::TUNNEL_ONLY) => {
+            "Your server only lets Remote Desktop in through itself, which this app can't do yet. Use RDP Gate on a computer.".into()
+        }
         Some("denied") | None => "The server refused this computer. Is it enrolled (rdpgate-server device-list)? Repeated failures also block your IP for a while.".into(),
         Some(e) => {
             let mut s = e.to_string();
@@ -573,16 +691,59 @@ pub async fn sign_in(dir: &Path, cfg: &ClientConfig, key: &SigningKey, code: &st
     if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
         return Err("Enter the 6-digit code from your authenticator app.".into());
     }
+    signed_in(dir, cfg, key, Payload { op: wire::OP_TOTP.into(), totp: code.into(), ..Default::default() }).await
+}
+
+/// Device key + an account at a sign-in service (`provider`, a
+/// [`Method::id`]) instead of a code. `show` opens the service's page
+/// ([`browser::open`]); then this waits for the browser to come back, until
+/// `cancel` is set.
+pub async fn sign_in_with(
+    dir: &Path,
+    cfg: &ClientConfig,
+    key: &SigningKey,
+    provider: &str,
+    show: impl FnOnce(&str) -> Result<()>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Grant> {
+    let waiting = browser::Waiting::start().await?;
+    let begin = Payload { op: wire::OP_OIDC_BEGIN.into(), provider: provider.into(), ..Default::default() };
+    let (resp, target, _) = exchange(dir, cfg, key, begin).await?;
+    let (Some(page), Some(login), true) = (&resp.auth_url, &resp.login, resp.ok) else { return Err(explain(&resp)) };
+    let state = browser::state_of(page)?;
+    show(page)?;
+    let code = waiting.code(&state, cancel).await?;
+    // Back to the same place: only that server knows this sign-in.
+    let cfg = ClientConfig { connect_override: Some(target.addr), ..cfg.clone() };
+    signed_in(dir, &cfg, key, Payload { op: wire::OP_OIDC.into(), login: login.clone(), state, code, ..Default::default() }).await
+}
+
+/// Asks for access, through the server if that's the choice or the only way.
+async fn ask(dir: &Path, cfg: &ClientConfig, key: &SigningKey, mut p: Payload) -> Result<(Response, Target, Vec<Target>)> {
+    // A phone stops apps in the background, and the way through with them.
+    let can = !cfg!(target_os = "android");
+    p.tunnel = can && cfg.goes_through();
+    let first = exchange(dir, cfg, key, p.clone()).await?;
+    let only = first.0.error.as_deref().is_some_and(|e| e.starts_with(wire::TUNNEL_ONLY));
+    if p.tunnel || !can || !only {
+        return Ok(first);
+    }
+    p.tunnel = true;
+    let cfg = ClientConfig { connect_override: Some(first.1.addr), ..cfg.clone() };
+    exchange(dir, &cfg, key, p).await
+}
+
+/// Finishes a sign-in that `p` proves.
+async fn signed_in(dir: &Path, cfg: &ClientConfig, key: &SigningKey, p: Payload) -> Result<Grant> {
     // Saying what hardware this is lets the server remember it, in auto mode
     // or when asked to keep it signed in. Not asking, it says nothing.
     let keep = cfg.keep_signed_in;
     let hw = hardware(cfg, key).filter(|_| keep);
-    let p = Payload { op: wire::OP_TOTP.into(), totp: code.into(), hw: hw.clone().unwrap_or_default(), keep, ..Default::default() };
-    let (resp, target, rest) = exchange(dir, cfg, key, p).await?;
+    let (resp, target, rest) = ask(dir, cfg, key, Payload { hw: hw.clone().unwrap_or_default(), keep, ..p }).await?;
     if !resp.ok {
         return Err(explain(&resp));
     }
-    let mut grant = opened(cfg, key, resp, target, &rest).await;
+    let mut grant = opened(dir, cfg, key, resp, target, &rest).await?;
     match (&grant.auto, &hw, &cfg.hw_override) {
         (Some(token), Some(hw), None) => grant.remembered = trust::remember(dir, key, token, hw).is_ok(),
         // The server forgot it too.
@@ -590,6 +751,81 @@ pub async fn sign_in(dir: &Path, cfg: &ClientConfig, key: &SigningKey, code: &st
         _ => {}
     }
     Ok(grant)
+}
+
+/// Keeps what the server says about who uses this computer, and starts out
+/// with their Windows account. Returns the settings as they are now.
+fn learn(dir: &Path, cfg: &ClientConfig, resp: &Response) -> ClientConfig {
+    let Some(user) = resp.user.as_deref() else { return cfg.clone() }; // an older server
+    let methods = resp.methods.iter().map(|m| Method { id: m.id.clone(), name: clean(&m.name) }).collect();
+    let profile = Some(Profile { user: clean(user), methods, computers: resp.computers.iter().map(|c| clean(c)).collect() });
+    let account = resp.windows_account.as_deref().map(clean).filter(|a| !a.is_empty());
+    if let Ok(mut now) = load_config(dir)
+        && (now.profile != profile || (now.rdp_username.is_none() && account.is_some()))
+    {
+        now.profile = profile.clone();
+        now.rdp_username = now.rdp_username.or(account.clone());
+        let _ = save_config(dir, &now);
+    }
+    ClientConfig { profile, rdp_username: cfg.rdp_username.clone().or(account), ..cfg.clone() }
+}
+
+/// Asks the server how this computer's user can sign in and which computers
+/// they may use. Opens nothing.
+pub async fn info(dir: &Path, cfg: &ClientConfig, key: &SigningKey) -> Result<Profile> {
+    let (resp, ..) = exchange(dir, cfg, key, Payload { op: wire::OP_INFO.into(), ..Default::default() }).await?;
+    if !resp.ok {
+        return Err(match resp.error.as_deref() {
+            Some("unknown op") => "The server is older than this app; update RDP Gate there first.".into(),
+            _ => explain(&resp),
+        });
+    }
+    Ok(learn(dir, cfg, &resp).profile.unwrap_or_default())
+}
+
+/// What joining with an invite led to.
+#[derive(Debug, Clone)]
+pub struct Joined {
+    pub profile: Profile,
+    /// Someone new without another way to sign in gets 6-digit codes now:
+    /// the `otpauth://` link for their authenticator app, shown once.
+    pub otpauth: Option<String>,
+}
+
+impl Joined {
+    /// The secret in that link, in groups of four, for typing in by hand.
+    pub fn code_key(&self) -> Option<String> {
+        let url = url::Url::parse(self.otpauth.as_deref()?).ok()?;
+        let secret = url.query_pairs().find(|(k, _)| k == "secret")?.1.into_owned();
+        Some(secret.as_bytes().chunks(4).map(String::from_utf8_lossy).collect::<Vec<_>>().join(" "))
+    }
+}
+
+/// Enrolls this computer with an invite (`rdpgate-invite:…`): saves the
+/// server it names and registers this computer's key there.
+pub async fn join(dir: &Path, key: &SigningKey, invite: &str) -> Result<Joined> {
+    let invite = wire::Invite::decode(invite)?;
+    set_card(dir, &invite.card)?;
+    let cfg = load_config(dir)?;
+    let (resp, ..) = exchange(dir, &cfg, key, Payload { op: wire::OP_JOIN.into(), invite: invite.token, ..Default::default() }).await?;
+    if !resp.ok {
+        return Err(match resp.error.as_deref() {
+            Some("denied") | None => "The server refused this invite. Repeated failures also block your IP for a while.".into(),
+            _ => explain(&resp),
+        });
+    }
+    let profile = learn(dir, &cfg, &resp).profile.unwrap_or_default();
+    Ok(Joined { profile, otpauth: resp.otpauth.filter(|o| o.starts_with("otpauth://")) })
+}
+
+/// Gives this computer another name, before it is enrolled under it.
+pub fn rename_device(dir: &Path, name: &str) -> Result<()> {
+    if !valid_device_name(name) {
+        return Err("Computer name: 1-32 letters, digits, dots, dashes or underscores.".into());
+    }
+    let mut cfg = load_config(dir)?;
+    cfg.device = name.into();
+    save_config(dir, &cfg)
 }
 
 /// Why asking to stay signed in didn't work, after a sign-in that asked.
@@ -626,7 +862,17 @@ fn not_remembered(dir: &Path, resp: &Response) -> Option<String> {
 pub const SIGN_IN_AGAIN: &str = "Sign in with your passphrase and code.";
 
 /// The grant a successful sign-in (or auto-mode move) answered with.
-async fn opened(cfg: &ClientConfig, key: &SigningKey, resp: Response, target: Target, rest: &[Target]) -> Grant {
+async fn opened(dir: &Path, cfg: &ClientConfig, key: &SigningKey, resp: Response, target: Target, rest: &[Target]) -> Result<Grant> {
+    let cfg = &learn(dir, cfg, &resp);
+    let expires = resp.expires.unwrap_or_default();
+    let through = match resp.session.clone() {
+        Some(token) => {
+            let hard_expires = resp.hard_expires.unwrap_or(i64::MAX);
+            let session = gateway::Session { dir: dir.into(), cfg: cfg.clone(), key: key.clone(), token, expires, hard_expires };
+            Some(Gateway::open(target.addr, session)?)
+        }
+        None => None,
+    };
     let source = resp.ip.as_deref().and_then(|i| i.parse::<IpAddr>().ok());
     // What the server opened: this address, or for IPv6 its whole /64.
     let mut ip = source.map(rdpgate_core::describe_scope).unwrap_or_default();
@@ -636,9 +882,9 @@ async fn opened(cfg: &ClientConfig, key: &SigningKey, resp: Response, target: Ta
     {
         ip = format!("{ip} and {also}");
     }
-    Grant {
+    Ok(Grant {
         ip,
-        expires: resp.expires.unwrap_or_default(),
+        expires,
         hard_expires: resp.hard_expires,
         server_addr: target.addr,
         rdp_port: target.rdp_port.or(resp.rdp_port).unwrap_or(3389),
@@ -646,7 +892,8 @@ async fn opened(cfg: &ClientConfig, key: &SigningKey, resp: Response, target: Ta
         source,
         auto: resp.auto.filter(|t| !t.is_empty()),
         remembered: false,
-    }
+        through,
+    })
 }
 
 /// What one auto-mode check found.
@@ -690,7 +937,7 @@ pub async fn follow(dir: &Path, cfg: &ClientConfig, key: &SigningKey, grant: &Gr
         target.rdp_port = Some(grant.rdp_port);
     }
     let cert = grant.rdp_cert_sha256.clone();
-    let mut moved = opened(&cfg, key, resp, target, &rest).await;
+    let mut moved = opened(dir, &cfg, key, resp, target, &rest).await?;
     moved.rdp_cert_sha256 = moved.rdp_cert_sha256.or(cert);
     (moved.auto, moved.remembered) = (grant.auto.clone(), grant.remembered);
     Ok(Followed::Moved(moved))
@@ -702,11 +949,11 @@ pub async fn follow(dir: &Path, cfg: &ClientConfig, key: &SigningKey, grant: &Gr
 pub async fn open(dir: &Path, cfg: &ClientConfig, key: &SigningKey, token: &str) -> Result<Grant> {
     let hw = hardware(cfg, key).ok_or("this computer's hardware can't be read, so it can't be remembered")?;
     let p = Payload { op: wire::OP_OPEN.into(), auto: token.into(), hw, ..Default::default() };
-    let (resp, target, rest) = exchange(dir, cfg, key, p).await?;
+    let (resp, target, rest) = ask(dir, cfg, key, p).await?;
     if !resp.ok {
         return Err(not_remembered(dir, &resp).unwrap_or_else(|| explain(&resp)));
     }
-    let mut grant = opened(cfg, key, resp, target, &rest).await;
+    let mut grant = opened(dir, cfg, key, resp, target, &rest).await?;
     (grant.auto, grant.remembered) = (Some(token.into()), true);
     Ok(grant)
 }
@@ -775,6 +1022,17 @@ pub async fn keep_following(
 ) {
     use std::sync::atomic::Ordering;
     use tokio::time::Instant;
+    if let Some(g) = grant.through {
+        // Through the server, this computer's address doesn't matter: only
+        // the session ending does.
+        while !stop.load(Ordering::SeqCst) {
+            if g.ended() {
+                return on(FollowEvent::Closed);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        return;
+    }
     let mut wait = FOLLOW_EVERY;
     let mut route = local_route();
     let mut looked = Instant::now();
@@ -851,7 +1109,17 @@ async fn link_other_family(cfg: &ClientConfig, key: &SigningKey, signed_in: Targ
 
 /// Closes the firewall for this network again.
 pub async fn lock(dir: &Path, cfg: &ClientConfig, key: &SigningKey) -> Result<String> {
-    let (resp, ..) = exchange(dir, cfg, key, Payload { op: wire::OP_REVOKE.into(), ..Default::default() }).await?;
+    close(dir, cfg, key, String::new()).await
+}
+
+/// Closes what `grant` opened, whichever way it goes.
+pub async fn lock_grant(dir: &Path, cfg: &ClientConfig, key: &SigningKey, grant: &Grant) -> Result<String> {
+    close(dir, cfg, key, grant.through.as_ref().map(|g| g.token().to_string()).unwrap_or_default()).await?;
+    Ok(grant.ip.clone())
+}
+
+async fn close(dir: &Path, cfg: &ClientConfig, key: &SigningKey, session: String) -> Result<String> {
+    let (resp, ..) = exchange(dir, cfg, key, Payload { op: wire::OP_REVOKE.into(), session, ..Default::default() }).await?;
     if !resp.ok {
         return Err(explain(&resp));
     }
@@ -871,6 +1139,9 @@ pub enum RdpCheck {
 /// reported over the authenticated channel. A mismatch is an error: someone
 /// is intercepting the RDP connection.
 pub async fn verify_rdp(grant: &Grant) -> Result<RdpCheck> {
+    if let Some(name) = grant.other_computer() {
+        return Ok(RdpCheck::Unchecked(format!("{name} is behind your server, which doesn't vouch for it; Remote Desktop checks it itself")));
+    }
     let Some(expected) = &grant.rdp_cert_sha256 else {
         return Ok(RdpCheck::Unchecked("the server could not read its own Remote Desktop certificate".into()));
     };
@@ -889,10 +1160,11 @@ pub async fn verify_rdp(grant: &Grant) -> Result<RdpCheck> {
 
 /// Writes a .rdp file pointing at the exact address the server proved
 /// itself at, with this computer's Remote Desktop settings. A saved Windows
-/// password is handed to Remote Desktop where it can take one ([`winpass`]).
+/// password is handed to Remote Desktop where it can take one ([`winpass`]),
+/// but only for the server itself: nobody vouches for the computers behind it.
 pub fn write_rdp_file(dir: &Path, cfg: &ClientConfig, grant: &Grant) -> Result<PathBuf> {
     let user = cfg.rdp_username.as_deref().filter(|u| !u.is_empty());
-    let signs_in = user.is_some_and(|u| winpass::prepare(dir, u, grant.server_addr.ip()));
+    let signs_in = grant.other_computer().is_none() && user.is_some_and(|u| winpass::prepare(dir, u, grant.rdp_target().ip()));
     let mut lines = vec![
         format!("full address:s:{}", grant.rdp_target()),
         format!("prompt for credentials:i:{}", u8::from(!signs_in)),
@@ -1016,6 +1288,7 @@ mod tests {
             source: None,
             auto: None,
             remembered: false,
+            through: None,
         };
         let text = std::fs::read_to_string(write_rdp_file(&dir, &cfg, &grant).unwrap()).unwrap();
         let lines: Vec<&str> = text.lines().collect();

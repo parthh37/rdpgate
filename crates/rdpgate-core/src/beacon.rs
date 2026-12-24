@@ -48,6 +48,9 @@ pub struct Location {
     /// when the server allows sign-in from there. Older clients ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan: Option<LanLocation>,
+    /// Where computers connected to it over WireGuard reach it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wg: Option<LanLocation>,
 }
 
 /// The server's address on its own network (no router in between).
@@ -250,7 +253,7 @@ mod tests {
     fn beacon_roundtrip_and_tamper() {
         let server = key();
         let bk = crate::random_bytes::<32>();
-        let loc = Location { ip: "203.0.113.7".parse().unwrap(), ip6: None, ip6_port: None, ip6_rdp_port: None, port: 47443, rdp_port: 3389, ts: 1_700_000_000, lan: None };
+        let loc = Location { ip: "203.0.113.7".parse().unwrap(), ip6: None, ip6_port: None, ip6_rdp_port: None, port: 47443, rdp_port: 3389, ts: 1_700_000_000, lan: None, wg: None };
         let text = seal(&loc, &server, &bk).unwrap();
         assert_eq!(open(&text, &server.verifying_key(), &bk).unwrap(), loc);
         let lan = LanLocation { ip: "192.168.1.20".parse().unwrap(), port: 47443, rdp_port: 3389 };

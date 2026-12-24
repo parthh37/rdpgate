@@ -15,11 +15,18 @@
 //! the gate checks that it is still remembered first. A move never extends
 //! `max_hours`. The session ends with the grant it follows (it closed, the
 //! computer locked, the service restarted) and is in memory only.
+//!
+//! Every grant belongs to a user. On each tick the grants are checked
+//! against the users again ([`Grants::enforce`]), so removing a computer,
+//! turning a user off or the end of their hours closes access within
+//! seconds. Access through the server itself instead of a firewall opening
+//! (see [`crate::tunnel`]) is kept here too, and follows the same rules.
 
 use crate::firewall::Firewall;
 use crate::handoff::{KeptAuto, KeptGrant};
 use crate::power::Power;
-use crate::state::now;
+use crate::state::{Access, now};
+use crate::tunnel::Tunnel;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -31,7 +38,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
 /// More simultaneous grants than this almost certainly means something is wrong.
-const MAX_GRANTS: usize = 32;
+const MAX_GRANTS: usize = 128;
 /// How long a grant survives after its last RDP connection drops.
 pub const GRACE: Duration = Duration::from_secs(120);
 /// Ticks (10 s each) between full reconciliations against the firewall.
@@ -40,8 +47,10 @@ const RECONCILE_EVERY: u32 = 30;
 /// other IP family (a dual-stack computer has one of each).
 const LINK_WINDOW: i64 = 60;
 
-struct Inner {
+pub(crate) struct Inner {
     grants: HashMap<IpAddr, Grant>,
+    /// Access through this server, by the hash of its session token.
+    pub(crate) tunnels: HashMap<String, Tunnel>,
     /// Revokes that failed; retried on every tick until they succeed.
     closing: HashSet<IpAddr>,
     /// Auto sessions, at most one per computer.
@@ -57,6 +66,7 @@ struct Auto {
     hard_expires: i64,
     /// The revoke token its grants share, so locking ends the session too.
     group: String,
+    access: Access,
 }
 
 /// What [`Grants::follow`] did.
@@ -82,25 +92,33 @@ struct Opening {
 
 pub struct Grants {
     fw: Arc<dyn Firewall>,
-    inner: Mutex<Inner>,
+    pub(crate) inner: Mutex<Inner>,
     /// Seconds to start Remote Desktop after signing in, and the most one
     /// grant can last. Can change while running, see [`Grants::set_limits`].
     grant: AtomicU64,
     max: AtomicU64,
     allow_private: bool,
+    /// WireGuard addresses of known computers: private, but each is one
+    /// computer that proved its key, so they may have grants.
+    vpn: std::sync::RwLock<HashSet<IpAddr>>,
     status_file: Option<PathBuf>,
     power: Option<Arc<dyn Power>>,
     /// Whether the power request is currently held.
     awake: AtomicBool,
-    shutting_down: AtomicBool,
+    pub(crate) shutting_down: AtomicBool,
     ticks: AtomicU32,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Grant {
     pub ip: IpAddr,
-    /// "device <name>" or "passkey <name>"
+    /// "device <name>", "passkey <name>", "web <user>" or "wireguard <name>"
     pub who: String,
+    /// Whose access this is.
+    pub user: String,
+    /// Through this server ([`crate::tunnel`]) rather than the firewall.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tunnel: bool,
     pub created: i64,
     /// Unix seconds; the grant lapses here unless RDP is connected.
     pub expires: i64,
@@ -115,6 +133,20 @@ pub struct Grant {
     /// address in the other IP family, see [`Grants::link`].
     #[serde(skip)]
     pub link: Option<(String, i64)>,
+    #[serde(skip)]
+    pub access: Access,
+}
+
+impl Grant {
+    /// Whether nothing keeps it open any more at `t`, and why.
+    pub(crate) fn over(&self, t: i64) -> Option<&'static str> {
+        let keep_until = self.expires.max(self.last_connected.map_or(0, |c| c + GRACE.as_secs() as i64));
+        if t >= self.hard_expires {
+            Some(if self.access.until.is_some_and(|u| t >= u) { "this user's time ended" } else { "max_hours reached" })
+        } else {
+            (t >= keep_until).then_some("expired")
+        }
+    }
 }
 
 /// True for addresses that identify one internet host. Private, loopback,
@@ -155,7 +187,8 @@ impl Grants {
     pub fn new(fw: Arc<dyn Firewall>, grant: Duration, max: Duration, allow_private: bool, status_file: Option<PathBuf>) -> Self {
         Grants {
             fw,
-            inner: Mutex::new(Inner { grants: HashMap::new(), closing: HashSet::new(), autos: Vec::new() }),
+            inner: Mutex::new(Inner { grants: HashMap::new(), tunnels: HashMap::new(), closing: HashSet::new(), autos: Vec::new() }),
+            vpn: Default::default(),
             grant: AtomicU64::new(grant.as_secs()),
             max: AtomicU64::new(max.as_secs()),
             allow_private,
@@ -183,14 +216,88 @@ impl Grants {
         }
         self.max.store(max, Ordering::SeqCst);
         let mut inner = self.inner.lock().await;
-        for g in inner.grants.values_mut() {
-            g.hard_expires = g.created + max as i64;
+        self.apply_limits(&mut inner);
+        self.changed(&inner);
+        crate::logln!("LIMITS time to connect {} min, longest session {:.1} h", grant / 60, max as f64 / 3600.0);
+    }
+
+    fn apply_limits(&self, inner: &mut Inner) {
+        for g in inner.grants.values_mut().chain(inner.tunnels.values_mut().map(|t| &mut t.grant)) {
+            g.hard_expires = self.hard_limit(g.created, &g.access);
         }
         for a in &mut inner.autos {
-            a.hard_expires = a.created + max as i64;
+            a.hard_expires = self.hard_limit(a.created, &a.access);
         }
-        self.changed(&inner.grants);
-        crate::logln!("LIMITS time to connect {} min, longest session {:.1} h", grant / 60, max as f64 / 3600.0);
+    }
+
+    /// When access opened at `created` ends no matter what: the longest
+    /// session (everyone's, or this user's if shorter) or the end of the
+    /// user's hours, whichever comes first.
+    pub(crate) fn hard_limit(&self, created: i64, a: &Access) -> i64 {
+        let max = self.max.load(Ordering::SeqCst);
+        let end = created + a.cap.map_or(max, |c| c.min(max)) as i64;
+        a.until.map_or(end, |u| u.min(end))
+    }
+
+    /// Seconds someone has to connect after signing in.
+    pub(crate) fn grant_secs(&self) -> i64 {
+        self.grant.load(Ordering::SeqCst) as i64
+    }
+
+    /// Checks everything that's open against the users as they are now.
+    /// `check` gets [`Grant::who`]; what it refuses is closed, and changed
+    /// limits apply to the rest.
+    pub async fn enforce(&self, check: impl Fn(&str) -> Result<Access, String>) {
+        let mut inner = self.inner.lock().await;
+        let mut refused = Vec::new();
+        for g in inner.grants.values_mut() {
+            match check(&g.who) {
+                Ok(a) => (g.user, g.access) = (a.user.clone(), a),
+                Err(e) => refused.push((g.ip, e)),
+            }
+        }
+        inner.autos.retain_mut(|a| match check(&a.who) {
+            Ok(access) => {
+                a.access = access;
+                true
+            }
+            Err(_) => false,
+        });
+        for (ip, why) in refused {
+            self.close(&mut inner, ip, &why).await;
+        }
+        let before = inner.tunnels.len();
+        inner.tunnels.retain(|_, t| match check(&t.grant.who) {
+            Ok(a) => {
+                (t.grant.user, t.grant.access) = (a.user.clone(), a);
+                true
+            }
+            Err(e) => {
+                crate::logln!("TUNNEL closed who={:?} reason={e}", t.grant.who);
+                false
+            }
+        });
+        self.apply_limits(&mut inner);
+        if inner.tunnels.len() != before {
+            self.changed(&inner);
+        }
+    }
+
+    /// Gives a trusted WireGuard computer's grant more time to connect, up
+    /// to its longest session. False when `ip` has no grant (any more).
+    pub async fn keep_open(&self, ip: IpAddr) -> bool {
+        let mut inner = self.inner.lock().await;
+        let Some(g) = inner.grants.get_mut(&ip) else { return false };
+        // Someone who signed in there has the usual time.
+        if g.who.starts_with("wireguard ") {
+            g.expires = now() + self.grant_secs();
+        }
+        true
+    }
+
+    /// The WireGuard addresses of the computers set up for it.
+    pub fn set_vpn(&self, ips: HashSet<IpAddr>) {
+        *self.vpn.write().unwrap() = ips;
     }
 
     pub fn firewall(&self) -> Arc<dyn Firewall> {
@@ -199,11 +306,11 @@ impl Grants {
 
     /// Opens (or refreshes) the firewall for `ip`. Runs to completion even if
     /// the caller goes away, so a rule is never added without being tracked.
-    pub async fn allow(self: &Arc<Self>, ip: IpAddr, who: String) -> Result<Grant, String> {
+    pub async fn allow(self: &Arc<Self>, ip: IpAddr, who: String, access: Access) -> Result<Grant, String> {
         let me = self.clone();
         tokio::spawn(async move {
             let mut inner = me.inner.lock().await;
-            me.open(&mut inner, ip, who, Opening::default()).await
+            me.open(&mut inner, ip, who, access, Opening::default()).await
         })
         .await
         .map_err(|e| format!("grant task: {e}"))?
@@ -220,7 +327,13 @@ impl Grants {
             self.close(&mut inner, ip, &format!("{} opened access again at {}", g.who, g.ip)).await;
         }
         inner.autos.retain(|a| a.who != g.who);
-        inner.autos.push(Auto { who: g.who.clone(), created: g.created, hard_expires: g.hard_expires, group: g.revoke_token.clone() });
+        inner.autos.push(Auto {
+            who: g.who.clone(),
+            created: g.created,
+            hard_expires: g.hard_expires,
+            group: g.revoke_token.clone(),
+            access: g.access.clone(),
+        });
     }
 
     /// Auto mode: `who` (already checked as remembered) asks from `ip`. If
@@ -242,7 +355,7 @@ impl Grants {
         if now() >= a.hard_expires {
             return Err(closed());
         }
-        let (group, created) = (a.group.clone(), a.created);
+        let (group, created, access) = (a.group.clone(), a.created, a.access.clone());
         if let Some(g) = inner.grants.get(&ip).filter(|g| g.revoke_token == group) {
             return Ok((g.clone(), Renewed::Same));
         }
@@ -251,7 +364,7 @@ impl Grants {
             return Err(closed());
         }
         let opening = Opening { group: Some(group), link: true, created: Some(created) };
-        let g = self.open(&mut inner, ip, who.to_string(), opening).await?;
+        let g = self.open(&mut inner, ip, who.to_string(), access, opening).await?;
         for &o in &old {
             self.close(&mut inner, o, &format!("{who} moved to {ip}")).await;
         }
@@ -265,7 +378,7 @@ impl Grants {
     /// match that sign-in. The two grants then close together.
     pub async fn link(self: &Arc<Self>, token: &str, ip: IpAddr, who: &str) -> Result<Grant, String> {
         let (ip, t) = (rdpgate_core::grant_scope(ip), now());
-        let (group, created, first) = {
+        let (group, created, first, access) = {
             let mut inner = self.inner.lock().await;
             let g = inner
                 .grants
@@ -282,14 +395,14 @@ impl Grants {
             if g.ip.is_ipv4() == ip.is_ipv4() {
                 return Err(format!("{ip} is the same IP family as {}", g.ip));
             }
-            (g.revoke_token.clone(), g.created, g.ip)
+            (g.revoke_token.clone(), g.created, g.ip, g.access.clone())
         };
         let me = self.clone();
         let who = format!("{who} with {}", rdpgate_core::describe_scope(first));
         let opening = Opening { group: Some(group), link: false, created: Some(created) };
         tokio::spawn(async move {
             let mut inner = me.inner.lock().await;
-            me.open(&mut inner, ip, who, opening).await
+            me.open(&mut inner, ip, who, access, opening).await
         })
         .await
         .map_err(|e| format!("grant task: {e}"))?
@@ -298,6 +411,9 @@ impl Grants {
     /// Whether `ip` may have a grant at all, with the current settings.
     fn admissible(&self, ip: IpAddr) -> Result<(), String> {
         let ip = ip.to_canonical();
+        if self.vpn.read().unwrap().contains(&ip) {
+            return Ok(());
+        }
         if !self.allow_private && !is_public(ip) {
             return Err(format!(
                 "{ip} is not a public address. If your router rewrites source addresses, a grant for it would open \
@@ -315,7 +431,7 @@ impl Grants {
         Ok(())
     }
 
-    async fn open(&self, inner: &mut Inner, ip: IpAddr, who: String, how: Opening) -> Result<Grant, String> {
+    async fn open(&self, inner: &mut Inner, ip: IpAddr, who: String, access: Access, how: Opening) -> Result<Grant, String> {
         let ip = ip.to_canonical();
         self.admissible(ip)?;
         if self.shutting_down.load(Ordering::SeqCst) {
@@ -336,16 +452,25 @@ impl Grants {
         let g = Grant {
             ip,
             who,
+            user: access.user.clone(),
+            tunnel: false,
             created,
-            expires: t + self.grant.load(Ordering::SeqCst) as i64,
-            hard_expires: created + self.max.load(Ordering::SeqCst) as i64,
+            expires: t + self.grant_secs(),
+            hard_expires: self.hard_limit(created, &access),
             last_connected: inner.grants.get(&ip).and_then(|g| g.last_connected),
             link: (how.link || how.group.is_none()).then(|| (rdpgate_core::random_token::<24>(), t + LINK_WINDOW)),
             revoke_token: how.group.unwrap_or_else(rdpgate_core::random_token::<24>),
+            access,
         };
         inner.grants.insert(ip, g.clone());
-        self.changed(&inner.grants);
-        crate::logln!("GRANT open ip={} who={:?} until={}", rdpgate_core::describe_scope(ip), g.who, crate::log::local(g.expires));
+        self.changed(inner);
+        crate::logln!(
+            "GRANT open ip={} who={:?} user={:?} until={}",
+            rdpgate_core::describe_scope(ip),
+            g.who,
+            g.user,
+            crate::log::local(g.expires)
+        );
         Ok(g)
     }
 
@@ -363,7 +488,7 @@ impl Grants {
         }
         if existed {
             crate::logln!("GRANT closed ip={} reason={why}", rdpgate_core::describe_scope(ip));
-            self.changed(&inner.grants);
+            self.changed(inner);
         }
         existed
     }
@@ -413,31 +538,34 @@ impl Grants {
         }
         inner.grants.clear();
         inner.autos.clear();
-        self.changed(&inner.grants);
+        inner.tunnels.clear();
+        self.changed(&inner);
     }
 
     /// For a planned restart: refuses new grants and hands the open ones,
     /// with their firewall rules left in place, to the next run (see
     /// [`crate::handoff`]). Only revokes that were failing are retried.
-    pub async fn hand_off(&self) -> (Vec<KeptGrant>, Vec<KeptAuto>) {
+    ///
+    /// Connections through this server end with the process, but their
+    /// sessions are handed over (last), so Remote Desktop's own reconnecting
+    /// gets back in.
+    pub async fn hand_off(&self) -> (Vec<KeptGrant>, Vec<KeptAuto>, Vec<KeptGrant>) {
+        let kept = |g: Grant| KeptGrant {
+            ip: g.ip,
+            who: g.who,
+            created: g.created,
+            expires: g.expires,
+            hard_expires: g.hard_expires,
+            last_connected: g.last_connected,
+            revoke_token: g.revoke_token,
+        };
         self.shutting_down.store(true, Ordering::SeqCst);
         let mut inner = self.inner.lock().await;
         for ip in inner.closing.clone() {
             self.close(&mut inner, ip, "service restarting").await;
         }
-        let grants = inner
-            .grants
-            .drain()
-            .map(|(_, g)| KeptGrant {
-                ip: g.ip,
-                who: g.who,
-                created: g.created,
-                expires: g.expires,
-                hard_expires: g.hard_expires,
-                last_connected: g.last_connected,
-                revoke_token: g.revoke_token,
-            })
-            .collect();
+        let grants = inner.grants.drain().map(|(_, g)| kept(g)).collect();
+        let tunnels = inner.tunnels.drain().map(|(_, t)| kept(t.grant)).collect();
         let autos = inner
             .autos
             .drain(..)
@@ -445,7 +573,7 @@ impl Grants {
             .collect();
         // grants.json keeps showing them until the next run takes over.
         self.sync_power(false);
-        (grants, autos)
+        (grants, autos, tunnels)
     }
 
     /// The grants of a hand-over that may stay open with the current
@@ -487,7 +615,6 @@ impl Grants {
                 return 0;
             }
         };
-        let max = self.max.load(Ordering::SeqCst) as i64;
         let mut inner = self.inner.lock().await;
         for k in kept {
             if !rules.contains(&k.ip) {
@@ -498,26 +625,35 @@ impl Grants {
                 break;
             }
             crate::logln!("GRANT kept ip={} who={:?} (open since before the restart)", rdpgate_core::describe_scope(k.ip), k.who);
-            let g = Grant {
-                ip: k.ip,
-                who: k.who,
-                created: k.created,
-                expires: k.expires,
-                hard_expires: k.created + max,
-                last_connected: k.last_connected,
-                revoke_token: k.revoke_token,
-                link: None,
-            };
-            inner.grants.insert(g.ip, g);
+            // The first `enforce`, right after this, fills in the user's limits.
+            inner.grants.insert(k.ip, self.adopted(k, false));
         }
         let groups: HashSet<String> = inner.grants.values().map(|g| g.revoke_token.clone()).collect();
         for a in autos.into_iter().filter(|a| groups.contains(&a.group)) {
             inner.autos.retain(|o| o.who != a.who);
-            inner.autos.push(Auto { who: a.who, created: a.created, hard_expires: a.created + max, group: a.group });
+            let access = Access::default();
+            inner.autos.push(Auto { hard_expires: self.hard_limit(a.created, &access), who: a.who, created: a.created, group: a.group, access });
         }
         let n = inner.grants.len();
-        self.changed(&inner.grants);
+        self.changed(&inner);
         n
+    }
+
+    pub(crate) fn adopted(&self, k: KeptGrant, tunnel: bool) -> Grant {
+        let access = Access::default();
+        Grant {
+            ip: k.ip,
+            who: k.who,
+            user: String::new(),
+            tunnel,
+            created: k.created,
+            expires: k.expires,
+            hard_expires: self.hard_limit(k.created, &access),
+            last_connected: k.last_connected,
+            revoke_token: k.revoke_token,
+            link: None,
+            access,
+        }
     }
 
     /// Refreshes grants with live RDP connections, closes expired ones,
@@ -550,6 +686,7 @@ impl Grants {
 
         let t = now();
         inner.autos.retain(|a| t < a.hard_expires);
+        self.tick_tunnels(&mut inner, t);
         if inner.grants.is_empty() {
             return;
         }
@@ -572,26 +709,28 @@ impl Grants {
                 }
                 g.last_connected = Some(t);
             }
-            let keep_until = g.expires.max(g.last_connected.map_or(0, |c| c + GRACE.as_secs() as i64));
-            if t >= keep_until || t >= g.hard_expires {
-                expired.push((g.ip, if t >= g.hard_expires { "max_hours reached" } else { "expired" }));
+            if let Some(why) = g.over(t) {
+                expired.push((g.ip, why));
             }
         }
         for (ip, why) in expired {
             self.close(&mut inner, ip, why).await;
         }
-        self.changed(&inner.grants);
+        self.changed(&inner);
     }
 
+    /// Everything open, through the firewall and through this server.
     pub async fn list(&self) -> Vec<Grant> {
-        self.inner.lock().await.grants.values().cloned().collect()
+        let inner = self.inner.lock().await;
+        inner.grants.values().chain(inner.tunnels.values().map(|t| &t.grant)).cloned().collect()
     }
 
-    /// Runs after every change to the grant table, with `inner` locked.
-    fn changed(&self, map: &HashMap<IpAddr, Grant>) {
-        self.write_status(map);
-        crate::status::set_grants(map.values());
-        self.sync_power(!map.is_empty());
+    /// Runs after every change to what's open, with `inner` locked.
+    pub(crate) fn changed(&self, inner: &Inner) {
+        let all: Vec<&Grant> = inner.grants.values().chain(inner.tunnels.values().map(|t| &t.grant)).collect();
+        self.write_status(&all);
+        crate::status::set_grants(all.iter().copied());
+        self.sync_power(!all.is_empty());
     }
 
     /// Holds the power request from sign-in until the last grant closes, so
@@ -612,12 +751,11 @@ impl Grants {
     }
 
     /// grants.json lets `rdpgate-server status` show live grants without IPC.
-    fn write_status(&self, map: &HashMap<IpAddr, Grant>) {
-        if let Some(path) = &self.status_file {
-            let list: Vec<&Grant> = map.values().collect();
-            if let Ok(json) = serde_json::to_vec_pretty(&list) {
-                let _ = rdpgate_core::keystore::write_private(path, &json);
-            }
+    fn write_status(&self, list: &[&Grant]) {
+        if let Some(path) = &self.status_file
+            && let Ok(json) = serde_json::to_vec_pretty(list)
+        {
+            let _ = rdpgate_core::keystore::write_private(path, &json);
         }
     }
 }
@@ -637,7 +775,7 @@ mod tests {
         let grants = grants(fw.clone(), false);
         let ip: IpAddr = "81.2.69.160".parse().unwrap();
 
-        let g = grants.allow(ip, "device mac".into()).await.unwrap();
+        let g = grants.allow(ip, "device mac".into(), Access::default()).await.unwrap();
         assert!(fw.allowed.lock().unwrap().contains(&ip));
 
         // Connected: kept open even though grant_minutes (0 here) has passed.
@@ -651,7 +789,7 @@ mod tests {
         assert_eq!(grants.revoke_by_token("nope").await, None);
 
         // Not connected and expired: closed on the next tick.
-        grants.allow(ip, "device mac".into()).await.unwrap();
+        grants.allow(ip, "device mac".into(), Access::default()).await.unwrap();
         fw.peers.lock().unwrap().clear();
         grants.tick().await;
         assert!(fw.allowed.lock().unwrap().is_empty());
@@ -665,7 +803,7 @@ mod tests {
         let (signed_in, rdp): (IpAddr, IpAddr) =
             ("2405:201:2022:ca6f:8963:b2a5:373c:317d".parse().unwrap(), "2405:201:2022:ca6f:34c8:931b:a619:fcdd".parse().unwrap());
         let net: IpAddr = "2405:201:2022:ca6f::".parse().unwrap();
-        let g = grants.allow(signed_in, "device mac".into()).await.unwrap();
+        let g = grants.allow(signed_in, "device mac".into(), Access::default()).await.unwrap();
         assert_eq!(g.ip, net);
         assert_eq!(fw.allowed.lock().unwrap().iter().copied().collect::<Vec<_>>(), vec![net]);
 
@@ -691,16 +829,16 @@ mod tests {
         let fw = Arc::new(DryRun::default());
         let grants = grants(fw.clone(), false);
         let (v6, v4): (IpAddr, IpAddr) = ("2a00:1450::1".parse().unwrap(), "81.2.69.160".parse().unwrap());
-        let g = grants.allow(v6, "device mac".into()).await.unwrap();
+        let g = grants.allow(v6, "device mac".into(), Access::default()).await.unwrap();
         let token = g.link.clone().unwrap().0;
 
         let err = grants.link(&token, "2a00:1450::2".parse().unwrap(), "device mac").await.unwrap_err();
         assert!(err.contains("same IP family"), "{err}");
         assert!(grants.link(&token, v4, "device mac").await.is_err(), "a token works once, even after a refusal");
 
-        let token = grants.allow(v6, "device mac".into()).await.unwrap().link.unwrap().0;
+        let token = grants.allow(v6, "device mac".into(), Access::default()).await.unwrap().link.unwrap().0;
         assert!(grants.link(&token, v4, "device other").await.unwrap_err().contains("belongs to"));
-        let token = grants.allow(v6, "device mac".into()).await.unwrap().link.unwrap().0;
+        let token = grants.allow(v6, "device mac".into(), Access::default()).await.unwrap().link.unwrap().0;
         let linked = grants.link(&token, v4, "device mac").await.unwrap();
         assert_eq!(linked.who, "device mac with 2a00:1450::/64");
         assert!(linked.link.is_none(), "a linked grant can't link further");
@@ -717,7 +855,7 @@ mod tests {
         let fw = Arc::new(DryRun::default());
         let grants = Arc::new(Grants::new(fw.clone(), Duration::from_secs(600), Duration::from_secs(3600), false, None));
         let (home, cafe): (IpAddr, IpAddr) = ("81.2.69.160".parse().unwrap(), "81.2.69.200".parse().unwrap());
-        let g = grants.allow(home, "device mac".into()).await.unwrap();
+        let g = grants.allow(home, "device mac".into(), Access::default()).await.unwrap();
         grants.start_auto(&g).await;
         let closed = rdpgate_core::wire::CLOSED;
 
@@ -735,7 +873,7 @@ mod tests {
         assert!(moved.link.is_some(), "the new address can open its other IP family too");
 
         // Opening access again closes what the same computer had open before.
-        let again = grants.allow(home, "device mac".into()).await.unwrap();
+        let again = grants.allow(home, "device mac".into(), Access::default()).await.unwrap();
         grants.start_auto(&again).await;
         assert_eq!(fw.allowed.lock().unwrap().iter().copied().collect::<Vec<_>>(), vec![home]);
 
@@ -750,7 +888,7 @@ mod tests {
         let fw = Arc::new(DryRun::default());
         let grants = grants(fw.clone(), false); // grant_minutes 0: closes on the next tick
         let ip: IpAddr = "81.2.69.160".parse().unwrap();
-        grants.start_auto(&grants.allow(ip, "device mac".into()).await.unwrap()).await;
+        grants.start_auto(&grants.allow(ip, "device mac".into(), Access::default()).await.unwrap()).await;
         grants.tick().await;
         assert!(fw.allowed.lock().unwrap().is_empty(), "expired without Remote Desktop connecting");
         let closed = rdpgate_core::wire::CLOSED;
@@ -764,14 +902,14 @@ mod tests {
         let fw = Arc::new(DryRun::default());
         let grants = grants(fw.clone(), false);
         let ip: IpAddr = "81.2.69.160".parse().unwrap();
-        let g = grants.allow(ip, "device mac".into()).await.unwrap();
+        let g = grants.allow(ip, "device mac".into(), Access::default()).await.unwrap();
         assert_eq!(g.hard_expires - g.created, 3600);
 
         grants.set_limits(Duration::from_secs(600), Duration::from_secs(24 * 3600)).await;
         let open = grants.list().await;
         assert_eq!(open[0].hard_expires - open[0].created, 24 * 3600, "a running session gets the new cap");
         assert!(fw.allowed.lock().unwrap().contains(&ip), "and stays open");
-        let g2 = grants.allow("81.2.69.161".parse().unwrap(), "x".into()).await.unwrap();
+        let g2 = grants.allow("81.2.69.161".parse().unwrap(), "x".into(), Access::default()).await.unwrap();
         assert_eq!((g2.expires - g2.created, g2.hard_expires - g2.created), (600, 24 * 3600));
 
         // Shortening below what has already passed closes it on the next tick.
@@ -785,14 +923,14 @@ mod tests {
     async fn private_sources_are_refused_unless_enabled() {
         let fw = Arc::new(DryRun::default());
         for ip in ["10.0.0.1", "192.168.1.9", "100.64.0.7", "127.0.0.1", "::1", "fd00::5", "::ffff:10.1.1.1"] {
-            let err = grants(fw.clone(), false).allow(ip.parse().unwrap(), "x".into()).await.unwrap_err();
+            let err = grants(fw.clone(), false).allow(ip.parse().unwrap(), "x".into(), Access::default()).await.unwrap_err();
             assert!(err.contains("not a public address"), "{ip}: {err}");
         }
         assert!(fw.allowed.lock().unwrap().is_empty());
-        grants(fw.clone(), true).allow("10.123.45.67".parse().unwrap(), "x".into()).await.unwrap();
+        grants(fw.clone(), true).allow("10.123.45.67".parse().unwrap(), "x".into(), Access::default()).await.unwrap();
         // Even then, never this PC's own router (where there is one).
         if let Some(gw) = crate::router::default_gateway().filter(|g| !is_public(*g)) {
-            let err = grants(fw.clone(), true).allow(gw, "x".into()).await.unwrap_err();
+            let err = grants(fw.clone(), true).allow(gw, "x".into(), Access::default()).await.unwrap_err();
             assert!(err.contains("router's own address"), "{gw}: {err}");
         }
     }
@@ -808,8 +946,8 @@ mod tests {
         let (a, b): (IpAddr, IpAddr) = ("81.2.69.160".parse().unwrap(), "81.2.69.161".parse().unwrap());
         assert!(!awake());
 
-        g.allow(a, "device mac".into()).await.unwrap();
-        g.allow(b, "passkey phone".into()).await.unwrap();
+        g.allow(a, "device mac".into(), Access::default()).await.unwrap();
+        g.allow(b, "passkey phone".into(), Access::default()).await.unwrap();
         assert!(awake());
         g.revoke(a, "test").await;
         assert!(awake(), "another grant is still open");
@@ -822,7 +960,7 @@ mod tests {
         g.revoke(b, "test").await;
         assert!(!awake(), "sleep is allowed once the last grant closes");
 
-        g.allow(a, "device mac".into()).await.unwrap();
+        g.allow(a, "device mac".into(), Access::default()).await.unwrap();
         g.shutdown().await;
         assert!(!awake(), "stopping the service releases it");
     }
@@ -832,14 +970,14 @@ mod tests {
         let fw = Arc::new(DryRun::default());
         let old = Arc::new(Grants::new(fw.clone(), Duration::from_secs(600), Duration::from_secs(3600), false, None));
         let (home, other): (IpAddr, IpAddr) = ("81.2.69.160".parse().unwrap(), "81.2.69.161".parse().unwrap());
-        let g = old.allow(home, "device mac".into()).await.unwrap();
+        let g = old.allow(home, "device mac".into(), Access::default()).await.unwrap();
         old.start_auto(&g).await;
-        old.allow(other, "passkey phone".into()).await.unwrap();
+        old.allow(other, "passkey phone".into(), Access::default()).await.unwrap();
 
-        let (kept, autos) = old.hand_off().await;
+        let (kept, autos, _) = old.hand_off().await;
         assert_eq!(kept.len(), 2);
         assert_eq!(fw.allowed.lock().unwrap().len(), 2, "the rules stay while the service restarts");
-        assert!(old.allow(home, "x".into()).await.is_err(), "no new grants while handing over");
+        assert!(old.allow(home, "x".into(), Access::default()).await.is_err(), "no new grants while handing over");
 
         // The other address's rule went missing meanwhile: it isn't recreated.
         fw.allowed.lock().unwrap().remove(&other);
@@ -862,10 +1000,38 @@ mod tests {
     async fn a_handover_the_new_settings_dont_allow_is_closed() {
         let fw = Arc::new(DryRun::default());
         let old = grants(fw.clone(), true); // sign-in from this network on
-        old.allow("10.0.0.5".parse().unwrap(), "device laptop".into()).await.unwrap();
-        let (kept, _) = old.hand_off().await;
+        old.allow("10.0.0.5".parse().unwrap(), "device laptop".into(), Access::default()).await.unwrap();
+        let (kept, ..) = old.hand_off().await;
         let new = grants(fw.clone(), false); // and now off
         assert!(new.admissible_grants(kept).is_empty());
+    }
+
+    #[tokio::test]
+    async fn access_closes_when_its_user_may_no_longer_have_it() {
+        let fw = Arc::new(DryRun::default());
+        let g = grants(fw.clone(), false);
+        let (a, b): (IpAddr, IpAddr) = ("81.2.69.160".parse().unwrap(), "81.2.69.161".parse().unwrap());
+        g.start_auto(&g.allow(a, "device mac".into(), Access::default()).await.unwrap()).await;
+        g.allow(b, "device bobs".into(), Access { user: "bob".into(), cap: Some(60), until: None }).await.unwrap();
+        // Bob's own limit is shorter than everyone's.
+        let bob = g.list().await.into_iter().find(|g| g.ip == b).unwrap();
+        assert_eq!((bob.hard_expires - bob.created, bob.user.as_str()), (60, "bob"));
+
+        g.enforce(|who| if who == "device mac" { Err("removed".into()) } else { Ok(Access { user: "bob".into(), cap: None, until: None }) }).await;
+        assert_eq!(fw.allowed.lock().unwrap().iter().copied().collect::<Vec<_>>(), vec![b]);
+        assert_eq!(g.list().await[0].hard_expires - bob.created, 3600, "a changed limit applies to open access");
+        assert!(g.follow("81.2.69.162".parse().unwrap(), "device mac").await.is_err(), "nor can it follow back in");
+    }
+
+    #[tokio::test]
+    async fn known_wireguard_addresses_may_have_access() {
+        let fw = Arc::new(DryRun::default());
+        let g = grants(fw.clone(), false);
+        let ip: IpAddr = "10.77.0.2".parse().unwrap();
+        assert!(g.allow(ip, "device mac".into(), Access::default()).await.is_err());
+        g.set_vpn([ip].into());
+        g.allow(ip, "device mac".into(), Access::default()).await.unwrap();
+        assert!(g.allow("10.77.0.3".parse().unwrap(), "device mac".into(), Access::default()).await.is_err());
     }
 
     #[tokio::test]
@@ -877,9 +1043,9 @@ mod tests {
         g.tick().await; // first tick reconciles
         assert!(fw.allowed.lock().unwrap().is_empty());
 
-        g.allow("81.2.69.160".parse().unwrap(), "x".into()).await.unwrap();
+        g.allow("81.2.69.160".parse().unwrap(), "x".into(), Access::default()).await.unwrap();
         g.shutdown().await;
         assert!(fw.allowed.lock().unwrap().is_empty());
-        assert!(g.allow("81.2.69.160".parse().unwrap(), "x".into()).await.is_err(), "no grants after shutdown");
+        assert!(g.allow("81.2.69.160".parse().unwrap(), "x".into(), Access::default()).await.is_err(), "no grants after shutdown");
     }
 }

@@ -4256,6 +4256,7 @@ dependencies = [
  "dirs",
  "ed25519-dalek",
  "hex",
+ "qrcode",
  "rdpgate-core",
  "rpassword",
  "rustls",
@@ -4265,6 +4266,7 @@ dependencies = [
  "sha2 0.11.1",
  "tokio",
  "tokio-rustls",
+ "url",
  "webpki-roots",
  "windows-sys 0.61.2",
  "zeroize",
@@ -4316,9 +4318,11 @@ dependencies = [
 name = "rdpgate-server"
 version = "1.6.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "clap",
+ "curve25519-dalek",
  "ed25519-dalek",
  "getrandom 0.4.3",
  "hex",
@@ -4330,6 +4334,7 @@ dependencies = [
  "rcgen",
  "rdpgate-client",
  "rdpgate-core",
+ "ring",
  "rpassword",
  "rustls",
  "rustls-pki-types",
@@ -4339,8 +4344,10 @@ dependencies = [
  "sha2 0.11.1",
  "socket2",
  "subtle",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "ureq",
  "url",
  "uuid",
  "webauthn-authenticator-rs",
@@ -4356,7 +4363,6 @@ version = "1.6.0"
 dependencies = [
  "eframe",
  "embed-manifest",
- "qrcode",
  "rdpgate-core",
  "rdpgate-server",
  "rdpgate-ui",
@@ -4379,6 +4385,7 @@ name = "rdpgate-ui"
 version = "1.6.0"
 dependencies = [
  "egui",
+ "qrcode",
 ]
 
 [[package]]

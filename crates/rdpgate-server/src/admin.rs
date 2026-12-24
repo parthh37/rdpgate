@@ -5,13 +5,27 @@
 use crate::config::{BeaconConfig, Config, valid_name};
 use crate::identity::Identity;
 use crate::log::local;
-use crate::state::{Device, EnrollToken, MAX_FAILED_CODES, Store, TotpState, now, token_hash};
+use crate::state::{Device, EnrollToken, MAX_FAILED_CODES, State, Store, TotpState, now, token_hash};
 use rdpgate_core::{totp, wire};
 use std::path::Path;
+
+/// The first user, who things belong to when nobody else is named.
+pub fn owner(data: &Path) -> Result<String, String> {
+    Ok(Store::new(data).load()?.owner().name.clone())
+}
+
+/// `name` when given and known, or the owner.
+fn user_or_owner(st: &State, name: Option<&str>) -> Result<String, String> {
+    match name {
+        Some(n) => st.user(n).map(|u| u.name.clone()).ok_or(format!("no user named {n:?}")),
+        None => Ok(st.owner().name.clone()),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
     pub name: String,
+    pub user: String,
     pub fingerprint: String,
     pub added: i64,
     pub last_auth: Option<i64>,
@@ -28,6 +42,7 @@ pub fn devices(data: &Path) -> Result<Vec<DeviceInfo>, String> {
         .iter()
         .map(|d| DeviceInfo {
             name: d.name.clone(),
+            user: d.user.clone(),
             fingerprint: wire::parse_public_key(&d.public_key).map(|k| wire::fingerprint(&k)).unwrap_or_default(),
             added: d.added,
             last_auth: d.last_auth,
@@ -38,9 +53,9 @@ pub fn devices(data: &Path) -> Result<Vec<DeviceInfo>, String> {
         .collect())
 }
 
-/// Enrolls a computer. `key_text` may be the bare key or the whole
+/// Enrolls a computer for `user` (default: the owner). `key_text` may be the bare key or the whole
 /// `rdpgate-server device-add …` line its app shows. Returns its fingerprint.
-pub fn add_device(data: &Path, name: &str, key_text: &str) -> Result<String, String> {
+pub fn add_device(data: &Path, name: &str, key_text: &str, user: Option<&str>) -> Result<String, String> {
     let name = name.trim();
     if !valid_name(name) {
         return Err("Computer name: 1-32 letters, digits, dots, dashes or underscores.".into());
@@ -54,21 +69,14 @@ pub fn add_device(data: &Path, name: &str, key_text: &str) -> Result<String, Str
     let key = wire::parse_public_key(token)?;
     let encoded = wire::encode_public_key(&key);
     Store::new(data).update(|st| {
+        let user = user_or_owner(st, user)?;
         if st.devices.iter().any(|d| d.name == name) {
             return Err(format!("a computer named {name:?} is already enrolled"));
         }
         if let Some(d) = st.devices.iter().find(|d| d.public_key == encoded) {
             return Err(format!("that key is already enrolled as {:?}", d.name));
         }
-        st.devices.push(Device {
-            name: name.into(),
-            public_key: encoded.clone(),
-            added: now(),
-            last_auth: None,
-            failed_codes: 0,
-            auto: false,
-            trust: None,
-        });
+        st.devices.push(Device::new(name, &user, encoded.clone(), now()));
         Ok(())
     })?;
     Ok(wire::fingerprint(&key))
@@ -145,6 +153,7 @@ pub fn card(data: &Path) -> Result<String, String> {
 
 /// A new authenticator secret, not saved until a code from it is confirmed.
 pub struct TotpEnrollment {
+    pub user: String,
     secret: Vec<u8>,
     /// `otpauth://…`, for the QR code.
     pub uri: String,
@@ -152,17 +161,24 @@ pub struct TotpEnrollment {
     pub key: String,
 }
 
-pub fn totp_begin(data: &Path, replace: bool) -> Result<TotpEnrollment, String> {
+/// What an authenticator app shows under the code: whose it is, and at which
+/// server.
+pub fn totp_account(user: &str, fingerprint: &str) -> String {
+    format!("{user}@{}", fingerprint.get(..9).unwrap_or("server"))
+}
+
+/// For `user` (default: the owner).
+pub fn totp_begin(data: &Path, user: Option<&str>, replace: bool) -> Result<TotpEnrollment, String> {
     let st = Store::new(data).load()?;
-    if st.totp.is_some() && !replace {
+    let user = user_or_owner(&st, user)?;
+    if st.user(&user).is_some_and(|u| u.totp.is_some()) && !replace {
         return Err("6-digit codes are already set up (replace them to use a new phone; old codes stop working)".into());
     }
     let secret = totp::new_secret();
-    let account = format!("{}@{}", st.user_name, Identity::load_or_create(data)?.fingerprint().get(..9).unwrap_or("server"));
-    let uri = totp::uri("RDP Gate", &account, &secret);
+    let uri = totp::uri("RDP Gate", &totp_account(&user, &Identity::load_or_create(data)?.fingerprint()), &secret);
     let b32 = totp::base32(&secret);
     let key = b32.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" ");
-    Ok(TotpEnrollment { secret, uri, key })
+    Ok(TotpEnrollment { user, secret, uri, key })
 }
 
 /// Saves the secret if `code` is the one the authenticator app shows now.
@@ -171,7 +187,7 @@ pub fn totp_confirm(data: &Path, e: &TotpEnrollment, code: &str) -> Result<bool,
     let Some(step) = totp::validate(&e.secret, code.trim(), now() as u64, 0) else { return Ok(false) };
     let secret = e.secret.clone();
     Store::new(data).update(|st| {
-        st.totp = Some(TotpState { secret, last_step: step });
+        st.user_mut(&e.user).ok_or("this user was removed")?.totp = Some(TotpState { secret, last_step: step });
         Ok(())
     })?;
     Ok(true)
@@ -350,9 +366,9 @@ pub fn domain_off(data: &Path) -> Result<(), String> {
     cfg.save(data)
 }
 
-/// A one-time link that adds a passkey, valid for `minutes`. Returns the
-/// link and when it expires.
-pub fn passkey_link(data: &Path, minutes: u32) -> Result<(String, i64), String> {
+/// A one-time link that adds a passkey for `user` (default: the owner),
+/// valid for `minutes`. Returns the link and when it expires.
+pub fn passkey_link(data: &Path, user: Option<&str>, minutes: u32) -> Result<(String, i64), String> {
     if !(1..=60).contains(&minutes) {
         return Err("--minutes must be 1-60".into());
     }
@@ -364,7 +380,8 @@ pub fn passkey_link(data: &Path, minutes: u32) -> Result<(String, i64), String> 
     let expires = now() + minutes as i64 * 60;
     Store::new(data).update(|st| {
         st.enroll_tokens.retain(|t| t.expires > now());
-        st.enroll_tokens.push(EnrollToken { hash: token_hash(&token), expires });
+        let user = user_or_owner(st, user)?;
+        st.enroll_tokens.push(EnrollToken { hash: token_hash(&token), expires, user });
         Ok(())
     })?;
     Ok((format!("{url}#{token}"), expires))
@@ -385,6 +402,9 @@ pub fn remove_passkey(data: &Path, name: &str) -> Result<(), String> {
 pub struct GrantInfo {
     pub ip: String,
     pub who: String,
+    pub user: String,
+    /// Goes through this server instead of an opening in the firewall.
+    pub tunnel: bool,
     /// The time to start Remote Desktop runs out here.
     pub expires: i64,
     /// The grant ends here even while connected.
@@ -419,6 +439,7 @@ pub struct BeaconInfo {
 #[derive(Debug, Clone, Default)]
 pub struct PasskeyInfo {
     pub name: String,
+    pub user: String,
     pub added: i64,
     pub last_used: Option<i64>,
 }
@@ -442,9 +463,15 @@ pub struct Overview {
     pub cert_file: Option<String>,
     pub key_file: Option<String>,
     pub ipv6: bool,
+    /// The owner has 6-digit codes or an account to sign in with.
+    pub sign_in_ready: bool,
+    /// The owner's 6-digit codes are set up.
     pub totp: bool,
     pub passkeys: Vec<PasskeyInfo>,
     pub devices: usize,
+    pub users: usize,
+    /// Remote Desktop only through this server ([`Config::tunnel_only`]).
+    pub tunnel_only: bool,
     pub warnings: Vec<String>,
     pub grants: Vec<GrantInfo>,
     pub grant_minutes: u32,
@@ -491,6 +518,8 @@ pub fn overview(data: &Path) -> Result<Overview, String> {
             .map(|g| GrantInfo {
                 ip: g["ip"].as_str().map(|s| s.parse().map(rdpgate_core::describe_scope).unwrap_or_else(|_| s.to_string())).unwrap_or_else(|| "?".into()),
                 who: g["who"].as_str().unwrap_or("?").into(),
+                user: g["user"].as_str().unwrap_or_default().into(),
+                tunnel: g["tunnel"].as_bool().unwrap_or(false),
                 expires: g["expires"].as_i64().unwrap_or(0),
                 hard_expires: g["hard_expires"].as_i64().unwrap_or(0),
                 last_connected: g["last_connected"].as_i64(),
@@ -517,9 +546,12 @@ pub fn overview(data: &Path) -> Result<Overview, String> {
         cert_file: cfg.tls.cert_file.as_ref().map(|p| p.display().to_string()),
         key_file: cfg.tls.key_file.as_ref().map(|p| p.display().to_string()),
         ipv6: cfg.ipv6,
-        totp: st.totp.is_some(),
-        passkeys: st.passkeys.iter().map(|p| PasskeyInfo { name: p.name.clone(), added: p.added, last_used: p.last_used }).collect(),
+        sign_in_ready: st.owner().totp.is_some() || !st.owner().logins.is_empty(),
+        totp: st.owner().totp.is_some(),
+        passkeys: st.passkeys.iter().map(|p| PasskeyInfo { name: p.name.clone(), user: p.user.clone(), added: p.added, last_used: p.last_used }).collect(),
         devices: st.devices.len(),
+        users: st.users.len(),
+        tunnel_only: cfg.tunnel_only,
         warnings,
         grants,
         grant_minutes: cfg.grant_minutes,
