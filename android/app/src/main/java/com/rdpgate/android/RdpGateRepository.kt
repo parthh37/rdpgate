@@ -1,12 +1,21 @@
 package com.rdpgate.android
 
+import android.annotation.SuppressLint
 import android.content.Context
+import android.provider.Settings
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
 
-/** A failure with a message meant for the user. */
-class GateException(message: String, val interception: Boolean = false) : Exception(message)
+/**
+ * A failure with a message meant for the user. [forgotten]: the phone is no
+ * longer remembered, so it signs in with passphrase and code again.
+ */
+class GateException(
+    message: String,
+    val interception: Boolean = false,
+    val forgotten: Boolean = false,
+) : Exception(message)
 
 data class GateStatus(
     val setUp: Boolean,
@@ -20,6 +29,8 @@ data class GateStatus(
     val serverFingerprint: String?,
     /** The unlocked key is held in memory, so [RdpGateRepository.lock] can close access. */
     val signedIn: Boolean,
+    /** This phone stays signed in: a fingerprint or screen lock opens access again. */
+    val remembered: Boolean,
 )
 
 data class DeviceKey(val device: String, val publicKey: String, val fingerprint: String, val enrollCommand: String)
@@ -42,6 +53,15 @@ data class Grant(
     val rdpFile: String,
 )
 
+/** A sign-in with passphrase and code. */
+class SignedIn(
+    val grant: Grant,
+    /** Opens access again next time; keep it with [DeviceUnlock.store]. Null: not staying signed in. */
+    val unlockSecret: String?,
+    /** Why staying signed in didn't work, when it was asked for. */
+    val notKept: String?,
+)
+
 /**
  * Typed wrapper around [Native]. Every function blocks and throws
  * [GateException] on failure; call them from Dispatchers.IO.
@@ -49,6 +69,17 @@ data class Grant(
 class RdpGateRepository(context: Context) {
     private val dir: File = File(context.filesDir, "rdpgate")
     private val path: String = dir.absolutePath
+
+    /**
+     * This phone's ID for this app. The server keeps only a digest of it, mixed
+     * with the device key, to tell that a remembered phone is still the same one.
+     */
+    @SuppressLint("HardwareIds")
+    private val androidId: String =
+        Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID).orEmpty()
+
+    /** The access last opened, so the app shows it again after Android closed it. */
+    private val grantFile = File(dir, "grant.json")
 
     fun version(): String = call { Native.version() }.getString("version")
 
@@ -64,6 +95,7 @@ class RdpGateRepository(context: Context) {
             hasCard = j.optBoolean("hasCard"),
             serverFingerprint = j.stringOrNull("serverFingerprint"),
             signedIn = j.optBoolean("signedIn"),
+            remembered = j.optBoolean("remembered"),
         )
     }
 
@@ -84,23 +116,37 @@ class RdpGateRepository(context: Context) {
         call { Native.setRdpUsername(path, user) }
     }
 
-    fun signIn(passphrase: String, code: String): Grant {
-        val j = call { Native.signIn(path, passphrase, code) }
-        return Grant(
-            ip = j.getString("ip"),
-            expires = j.getLong("expires"),
-            hardExpires = j.longOrNull("hardExpires"),
-            whileConnected = j.stringOrNull("whileConnected").orEmpty(),
-            rdpTarget = j.getString("rdpTarget"),
-            rdpCheck = if (j.stringOrNull("rdpCheck") == "verified") RdpCheck.Verified else RdpCheck.Unchecked,
-            rdpCheckNote = j.stringOrNull("rdpCheckNote"),
-            rdpUri = j.stringOrNull("rdpUri").orEmpty(),
-            rdpFile = j.stringOrNull("rdpFile").orEmpty(),
-        )
+    /** Passphrase and code. With [keep], also asks the server to remember this phone. */
+    fun signIn(passphrase: String, code: String, keep: Boolean): SignedIn {
+        val j = call { Native.signIn(path, passphrase, code, keep, androidId) }
+        val grant = grantFrom(j)
+        saveGrant(grant)
+        return SignedIn(grant, j.stringOrNull("unlockSecret"), j.stringOrNull("notKept"))
+    }
+
+    /** Opens access with no passphrase or code, for a phone that stayed signed in. */
+    fun openRemembered(secret: String): Grant {
+        val grant = grantFrom(call { Native.openRemembered(path, secret, androidId) })
+        saveGrant(grant)
+        return grant
+    }
+
+    /** Holds the remembered key again (after a restart), so [lock] can close access. */
+    fun unlockRemembered(secret: String) {
+        call { Native.unlockRemembered(path, secret) }
+    }
+
+    /** Stops staying signed in on this phone. */
+    fun forgetRemembered() {
+        call { Native.forgetRemembered(path) }
     }
 
     /** Closes access now; returns the IP that was closed (may be empty). */
-    fun lock(): String = call { Native.lock(path) }.stringOrNull("ip").orEmpty()
+    fun lock(): String {
+        val ip = call { Native.lock(path) }.stringOrNull("ip").orEmpty()
+        clearGrant()
+        return ip
+    }
 
     /** Drops the unlocked key from memory. Access stays open until it expires. */
     fun forget() {
@@ -111,6 +157,41 @@ class RdpGateRepository(context: Context) {
     fun reset() {
         call { Native.reset(path) }
     }
+
+    /** The access last opened, while Remote Desktop can still start with it. */
+    fun savedGrant(): Grant? = runCatching {
+        grantFrom(JSONObject(grantFile.readText()))
+    }.getOrNull()?.takeIf { it.expires > System.currentTimeMillis() / 1000 }
+
+    fun clearGrant() {
+        grantFile.delete()
+    }
+
+    private fun saveGrant(g: Grant) {
+        val j = JSONObject()
+            .put("ip", g.ip)
+            .put("expires", g.expires)
+            .put("hardExpires", g.hardExpires ?: JSONObject.NULL)
+            .put("whileConnected", g.whileConnected)
+            .put("rdpTarget", g.rdpTarget)
+            .put("rdpCheck", if (g.rdpCheck == RdpCheck.Verified) "verified" else "unchecked")
+            .put("rdpCheckNote", g.rdpCheckNote ?: JSONObject.NULL)
+            .put("rdpUri", g.rdpUri)
+            .put("rdpFile", g.rdpFile)
+        runCatching { grantFile.writeText(j.toString()) }
+    }
+
+    private fun grantFrom(j: JSONObject) = Grant(
+        ip = j.getString("ip"),
+        expires = j.getLong("expires"),
+        hardExpires = j.longOrNull("hardExpires"),
+        whileConnected = j.stringOrNull("whileConnected").orEmpty(),
+        rdpTarget = j.getString("rdpTarget"),
+        rdpCheck = if (j.stringOrNull("rdpCheck") == "verified") RdpCheck.Verified else RdpCheck.Unchecked,
+        rdpCheckNote = j.stringOrNull("rdpCheckNote"),
+        rdpUri = j.stringOrNull("rdpUri").orEmpty(),
+        rdpFile = j.stringOrNull("rdpFile").orEmpty(),
+    )
 
     private inline fun call(native: () -> String): JSONObject {
         dir.mkdirs()
@@ -129,6 +210,7 @@ class RdpGateRepository(context: Context) {
             throw GateException(
                 message = json.stringOrNull("error") ?: "Something went wrong.",
                 interception = json.optBoolean("interception", false),
+                forgotten = json.optBoolean("forgotten", false),
             )
         }
         return json

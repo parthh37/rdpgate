@@ -46,7 +46,8 @@ Wi-Fi, carrier NAT). The gateway doesn't.
 - [ ] Code-signed Windows binaries and installers (Authenticode), notarized macOS app
 - [ ] Release-key rotation built into the updater
 - [ ] Device keys held in hardware: Secure Enclave (macOS), TPM (Windows)
-- [ ] Android: device key in the Android Keystore and Keep me signed in
+- [x] Android: Keep me signed in, opened with a fingerprint, face or screen lock (Keystore)
+- [ ] Android: the device key itself held in the Android Keystore
 - [ ] Optional "passkey **and** code" mode
 - [ ] Beacon key rotation (`rdpgate-server beacon-rotate`) and per-device beacon encryption
 - [ ] More beacon stores: your own HTTPS endpoint, S3/R2, DNS TXT on your own domain
