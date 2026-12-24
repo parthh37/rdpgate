@@ -11,8 +11,11 @@
 <main class="card">
   <p class="eyebrow">RDP Gate</p>
   <h1>Sign in to open Remote Desktop</h1>
-  <p>Confirm with your passkey (Touch ID, Face ID, Windows Hello or a security key). The server then lets this network's IP address reach Remote Desktop for a short time.</p>
-  <button id="go" type="button">Sign in with passkey</button>
+  <p>Confirm who you are, with your passkey (Touch ID, Face ID, Windows Hello or a security key) or an account you were given access with. The server then lets this network's IP address reach Remote Desktop for a short time.</p>
+  <div id="ways" class="ways">
+    <button id="go" type="button">Sign in with passkey</button>
+    <div id="services" class="ways"></div>
+  </div>
 
   <section id="granted" hidden>
     <dl class="facts">

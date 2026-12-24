@@ -83,9 +83,16 @@ pub fn listen_port(cfg: &Config) -> u16 {
 /// The port forwards this configuration needs: (protocol, external, internal).
 pub fn needed(cfg: &Config) -> Vec<(PortMappingProtocol, u16, u16)> {
     let listen_port = listen_port(cfg);
-    let mut v = vec![(PortMappingProtocol::TCP, cfg.public_port, listen_port), (PortMappingProtocol::TCP, cfg.rdp_public_port, cfg.rdp_port)];
-    if cfg.allow_udp {
-        v.push((PortMappingProtocol::UDP, cfg.rdp_public_port, cfg.rdp_port));
+    let mut v = vec![(PortMappingProtocol::TCP, cfg.public_port, listen_port)];
+    // With the gateway only, nothing outside ever needs the RDP port.
+    if !cfg.tunnel_only {
+        v.push((PortMappingProtocol::TCP, cfg.rdp_public_port, cfg.rdp_port));
+        if cfg.allow_udp {
+            v.push((PortMappingProtocol::UDP, cfg.rdp_public_port, cfg.rdp_port));
+        }
+    }
+    if let Some(w) = &cfg.wireguard {
+        v.push((PortMappingProtocol::UDP, w.port, w.port));
     }
     v
 }
@@ -254,6 +261,18 @@ pub async fn run(cfg: Config, mut shutdown: watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwards_only_what_is_used() {
+        let mut cfg = Config::new(None);
+        let ports = |c: &Config| needed(c).into_iter().map(|(p, ext, _)| (proto_name(p), ext)).collect::<Vec<_>>();
+        assert_eq!(ports(&cfg), [("TCP", 47443), ("TCP", 3389)]);
+        cfg.tunnel_only = true;
+        cfg.allow_udp = true;
+        assert_eq!(ports(&cfg), [("TCP", 47443)]);
+        cfg.wireguard = Some(crate::wireguard::WireGuardConfig::new(51820, crate::wireguard::DEFAULT_NETWORK));
+        assert_eq!(ports(&cfg), [("TCP", 47443), ("UDP", 51820)]);
+    }
 
     #[test]
     fn needed_forwards_follow_the_config() {

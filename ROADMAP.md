@@ -16,17 +16,28 @@
 - [x] Automatic Windows Firewall configuration (self-healing) and router port forwarding via UPnP, with carrier-grade NAT detection
 - [x] Signed auto-updates for server, apps and CLIs; one-click automated version bump and release
 
-## v0.2: Tunnel mode
+## v0.2: Gateway (tunnel) mode
 
-The biggest remaining weakness of v0.1 is that a firewall grant trusts an IP
-address, and many people can share one (hotel Wi-Fi, carrier NAT).
+A firewall grant trusts an IP address, and many people can share one (hotel
+Wi-Fi, carrier NAT). The gateway doesn't.
 
-- [ ] RDP carried inside the authenticated TLS connection: the client listens on
+- [x] RDP carried inside the authenticated TLS connection: the client listens on
       `127.0.0.1`, every TCP connection is signed with the device key, and the
       agent splices it to `127.0.0.1:3389`
-- [ ] No port 3389 forwarding at all; RDP blocked from every non-loopback address
+- [x] Gateway only: no port 3389 forwarding, the firewall never opens
+- [x] Other computers on the server's network, for the people they're given to
+- [x] Keep IP mode for browsers and devices without the app
+- [ ] Gateway sessions in the Android app
 - [ ] Browser approval for desktop sessions ("approve on your phone with a passkey")
-- [ ] Keep IP mode for browsers and devices without the app
+
+## Accounts
+
+- [x] Multiple users with their own devices, codes and passkeys, hours, end date and longest session
+- [x] One-time invites that enroll a computer in one step
+- [x] Sign in with Google, Microsoft, GitHub or any OpenID Connect service instead of a 6-digit code
+- [x] WireGuard to the server, with optional trusted devices
+- [ ] Invites and sign-in services in the Android app
+- [ ] Groups from the sign-in service (let in everyone in a team)
 
 ## Hardening
 
@@ -51,7 +62,6 @@ address, and many people can share one (hotel Wi-Fi, carrier NAT).
 - [ ] LAN allow-list (skip sign-in at home)
 - [x] IPv6 listening by default, with dual-stack grants and the IPv6 address in the beacon
 - [ ] NAT-PMP / PCP for routers without UPnP, and an outside-in reachability test
-- [ ] Multiple users with their own devices and passkeys
 - [ ] Small admin web page on the server (localhost only)
 
 ## Platforms

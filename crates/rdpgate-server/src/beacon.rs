@@ -151,11 +151,18 @@ pub fn lan_location(cfg: &Config) -> Option<LanLocation> {
     Some(LanLocation { ip: crate::router::lan_ip()?, port: crate::router::listen_port(cfg), rdp_port: cfg.rdp_port })
 }
 
+/// This PC's address for computers connected over WireGuard.
+fn wg_location(cfg: &Config) -> Option<LanLocation> {
+    let ip = cfg.wireguard.as_ref()?.server_ip().into();
+    Some(LanLocation { ip, port: crate::router::listen_port(cfg), rdp_port: cfg.rdp_port })
+}
+
 /// What the beacon says. The router's forwarded ports apply to IPv4 only:
 /// over IPv6 computers reach this PC's own ports.
 fn location(cfg: &Config, ips: PublicIps, lan: Option<LanLocation>) -> Option<Location> {
     let (port6, rdp_port6) = (crate::router::listen_port(cfg), cfg.rdp_port);
     let differs = |own: u16, forwarded: u16| (own != forwarded).then_some(own);
+    let wg = wg_location(cfg);
     let loc = match (ips.v4, ips.v6) {
         (Some(v4), v6) => Location {
             ip: IpAddr::V4(v4),
@@ -166,10 +173,11 @@ fn location(cfg: &Config, ips: PublicIps, lan: Option<LanLocation>) -> Option<Lo
             rdp_port: cfg.rdp_public_port,
             ts: now(),
             lan,
+            wg,
         },
         // Older clients only read `ip`, `port` and `rdp_port`.
         (None, Some(v6)) => {
-            Location { ip: IpAddr::V6(v6), ip6: None, ip6_port: None, ip6_rdp_port: None, port: port6, rdp_port: rdp_port6, ts: now(), lan }
+            Location { ip: IpAddr::V6(v6), ip6: None, ip6_port: None, ip6_rdp_port: None, port: port6, rdp_port: rdp_port6, ts: now(), lan, wg }
         }
         (None, None) => return None,
     };

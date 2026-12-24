@@ -126,6 +126,13 @@ if (Get-Service RDPGate -ErrorAction SilentlyContinue) {
     & sc.exe delete RDPGate | Out-Null
     Write-Host 'Service removed.'
 }
+# RDP Gate's WireGuard tunnel, after the service that would put it back.
+# WireGuard itself, if installed, stays.
+$WireGuard = Join-Path $env:ProgramFiles 'WireGuard\wireguard.exe'
+if ((Get-Service 'WireGuardTunnel$rdpgate' -ErrorAction SilentlyContinue) -and (Test-Path $WireGuard)) {
+    & $WireGuard /uninstalltunnelservice rdpgate
+    Write-Host 'WireGuard tunnel removed.'
+}
 # What the service told the tray icon (gone at the next reboot anyway).
 Remove-Item 'HKLM:\SOFTWARE\RDPGate' -Recurse -Force -ErrorAction SilentlyContinue
 Get-NetFirewallRule -DisplayName 'RDPGate-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule

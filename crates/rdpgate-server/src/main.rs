@@ -10,6 +10,8 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
+mod accounts_cli;
+
 #[derive(Parser)]
 #[command(name = "rdpgate-server", version, about = "RDP Gate: opens Remote Desktop only for signed-in devices and passkeys")]
 struct Cli {
@@ -104,8 +106,13 @@ enum Cmd {
         #[arg(long, hide = true)]
         already_applied: bool,
     },
+    #[command(flatten)]
+    Accounts(accounts_cli::Cmd),
     /// Set up 6-digit codes for desktop sign-in (shows a QR code)
     TotpSetup {
+        /// Whose codes (default: the owner's)
+        #[arg(long)]
+        user: Option<String>,
         #[arg(long)]
         force: bool,
         /// Invert the QR code for terminals with a light background
@@ -130,6 +137,9 @@ enum Cmd {
     },
     /// Print a one-time link that adds a passkey (needs domain-setup first)
     PasskeyEnroll {
+        /// Whose passkey (default: the owner's)
+        #[arg(long)]
+        user: Option<String>,
         #[arg(long, default_value_t = 15)]
         minutes: u32,
     },
@@ -140,6 +150,9 @@ enum Cmd {
         name: String,
         /// The computer's key (rdpgate-ed25519:…); asked for if left out
         public_key: Option<String>,
+        /// Whose computer it is (default: the owner's)
+        #[arg(long)]
+        user: Option<String>,
     },
     DeviceList,
     /// Remove a computer; it can no longer sign in
@@ -340,8 +353,9 @@ fn dispatch(cmd: Cmd, data: &Path) -> Result<(), String> {
         }
         Cmd::Status => status(data),
         Cmd::Protect { after_sign_in, yes, already_applied } => protect(data, after_sign_in, yes, already_applied),
-        Cmd::TotpSetup { force, invert } => totp_setup(data, force, invert),
-        Cmd::PasskeyEnroll { minutes } => passkey_enroll(data, minutes),
+        Cmd::Accounts(cmd) => accounts_cli::run(cmd, data),
+        Cmd::TotpSetup { user, force, invert } => totp_setup(data, user.as_deref(), force, invert),
+        Cmd::PasskeyEnroll { user, minutes } => passkey_enroll(data, user.as_deref(), minutes),
         Cmd::DomainSetup { host, cert, key, remove } => domain_setup(data, host, cert, key, remove),
         Cmd::PasskeyList => {
             let st = Store::new(data).load()?;
@@ -349,7 +363,7 @@ fn dispatch(cmd: Cmd, data: &Path) -> Result<(), String> {
                 println!("No passkeys. Add one with: rdpgate-server passkey-enroll");
             }
             for p in &st.passkeys {
-                println!("{:<24} added {}  last used {}", p.name, local(p.added), p.last_used.map(local).unwrap_or("never".into()));
+                println!("{:<24} {:<12} added {}  last used {}", p.name, p.user, local(p.added), p.last_used.map(local).unwrap_or("never".into()));
             }
             Ok(())
         }
@@ -358,7 +372,7 @@ fn dispatch(cmd: Cmd, data: &Path) -> Result<(), String> {
             println!("Removed passkey {name:?}.");
             Ok(())
         }
-        Cmd::DeviceAdd { name, public_key } => {
+        Cmd::DeviceAdd { name, public_key, user } => {
             let public_key = match public_key {
                 Some(k) => k,
                 // The command often arrives split over two lines; then
@@ -367,7 +381,7 @@ fn dispatch(cmd: Cmd, data: &Path) -> Result<(), String> {
                 None => ask("Paste this computer's key (rdpgate-ed25519:…), shown in its RDP Gate app: ")?
                     .ok_or("no key entered")?,
             };
-            let fingerprint = admin::add_device(data, &name, &public_key)?;
+            let fingerprint = admin::add_device(data, &name, &public_key, user.as_deref())?;
             println!("Enrolled {name:?}. Device fingerprint: {fingerprint}");
             println!("Check it matches the fingerprint shown on that computer.\n");
             print_card(&Config::load(data)?, &Identity::load_or_create(data)?);
@@ -387,8 +401,9 @@ fn dispatch(cmd: Cmd, data: &Path) -> Result<(), String> {
                     (false, None) => String::new(),
                 };
                 println!(
-                    "{:<20} {}  added {}  last sign-in {}{auto}{locked}",
+                    "{:<20} {:<12} {}  added {}  last sign-in {}{auto}{locked}",
                     d.name,
+                    d.user,
                     d.fingerprint,
                     local(d.added),
                     admin::when(d.last_auth)
@@ -398,7 +413,7 @@ fn dispatch(cmd: Cmd, data: &Path) -> Result<(), String> {
         }
         Cmd::DeviceRemove { name } => {
             admin::remove_device(data, &name)?;
-            println!("Removed {name:?}. It can no longer sign in. (Open grants close on their normal schedule.)");
+            println!("Removed {name:?}. It can no longer sign in, and its open access closes within seconds.");
             Ok(())
         }
         Cmd::DeviceUnlock { name } => {
@@ -463,8 +478,8 @@ fn dispatch(cmd: Cmd, data: &Path) -> Result<(), String> {
     }
 }
 
-fn passkey_enroll(data: &Path, minutes: u32) -> Result<(), String> {
-    let (link, expires) = admin::passkey_link(data, minutes)?;
+fn passkey_enroll(data: &Path, user: Option<&str>, minutes: u32) -> Result<(), String> {
+    let (link, expires) = admin::passkey_link(data, user, minutes)?;
     println!("Open this link on the device whose passkey you want to add.");
     println!("It works once, until {}:\n", local(expires));
     println!("    {link}\n");
@@ -610,7 +625,7 @@ fn domain_setup(data: &Path, host: Option<String>, cert: Option<PathBuf>, key: O
     if Store::new(data).load()?.passkeys.is_empty() {
         if yes_no("Create a link to add your first passkey now?", true)? {
             println!();
-            passkey_enroll(data, 15)?;
+            passkey_enroll(data, None, 15)?;
         } else {
             println!("Add one later with: rdpgate-server passkey-enroll");
         }
@@ -725,7 +740,22 @@ fn status(data: &Path) -> Result<(), String> {
     println!("IPv6:           {}", if cfg.ipv6 { "on (sign-in over IPv6, address in the beacon)" } else { "off" });
     println!("Grant window:   {} min, max {} h", cfg.grant_minutes, cfg.max_hours);
     println!("Keep awake:     {}", if cfg.keep_awake { "while someone is signed in" } else { "off" });
-    println!("6-digit codes:  {}", if st.totp.is_some() { "set up" } else { "not set up (totp-setup)" });
+    println!("Users:          {}", st.users.len());
+    println!("6-digit codes:  {}", if st.owner().totp.is_some() { "set up" } else { "not set up for the owner (totp-setup)" });
+    if !st.providers.is_empty() {
+        println!("Sign-in with:   {}", st.providers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "));
+    }
+    if cfg.tunnel_only {
+        println!("Gateway:        on for everyone; the firewall never opens");
+    }
+    if !st.computers.is_empty() {
+        println!("Behind this PC: {}", st.computers.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", "));
+    }
+    if let Some(w) = &cfg.wireguard {
+        let s = rdpgate_server::wireguard::Status::load(data);
+        let state = s.error.clone().unwrap_or_else(|| if s.up { "running".into() } else { "not started yet".into() });
+        println!("WireGuard:      UDP port {}, {} computer(s), {state}", w.port, st.wireguard_peers.len());
+    }
     println!("Passkeys:       {}", st.passkeys.len());
     println!("Devices:        {}", st.devices.len());
     let grants: Vec<serde_json::Value> = std::fs::read(data.join("grants.json"))
@@ -739,29 +769,37 @@ fn status(data: &Path) -> Result<(), String> {
     for w in &warnings {
         println!("WARNING:        {w}");
     }
-    println!("\nOpen firewall grants: {}", grants.len());
+    println!("\nOpen access: {}", grants.len());
     for g in grants {
         println!(
-            "  {:<40} {:<24} until {}",
+            "  {:<40} {:<24} {:<12} until {}{}",
             g["ip"].as_str().unwrap_or("?"),
             g["who"].as_str().unwrap_or("?"),
-            local(g["expires"].as_i64().unwrap_or(0))
+            g["user"].as_str().unwrap_or(""),
+            local(g["expires"].as_i64().unwrap_or(0)),
+            if g["tunnel"].as_bool() == Some(true) { "  through this server" } else { "" }
         );
     }
     Ok(())
 }
 
-fn totp_setup(data: &Path, force: bool, invert: bool) -> Result<(), String> {
-    // The code typed below is checked against the time: use the real one.
-    rdpgate_server::clock::sync_in_background();
-    let enrollment = admin::totp_begin(data, force).map_err(|e| {
-        if e.contains("already set up") { "6-digit codes are already set up (use --force to replace; old codes stop working)".into() } else { e }
-    })?;
-    let qr = QrCode::new(enrollment.uri.as_bytes()).map_err(|e| e.to_string())?;
+/// Shows `text` as a QR code in the terminal.
+fn print_qr(text: &str, invert: bool) -> Result<(), String> {
+    let qr = QrCode::new(text.as_bytes()).map_err(|e| e.to_string())?;
     // Terminals usually draw light text on a dark background, so by default the
     // "dark" modules are drawn as background and vice versa.
     let (dark, light) = if invert { (Dense1x2::Dark, Dense1x2::Light) } else { (Dense1x2::Light, Dense1x2::Dark) };
     println!("\n{}", qr.render::<Dense1x2>().dark_color(dark).light_color(light).quiet_zone(true).build());
+    Ok(())
+}
+
+fn totp_setup(data: &Path, user: Option<&str>, force: bool, invert: bool) -> Result<(), String> {
+    // The code typed below is checked against the time: use the real one.
+    rdpgate_server::clock::sync_in_background();
+    let enrollment = admin::totp_begin(data, user, force).map_err(|e| {
+        if e.contains("already set up") { "6-digit codes are already set up (use --force to replace; old codes stop working)".into() } else { e }
+    })?;
+    print_qr(&enrollment.uri, invert)?;
     println!("Scan it with your authenticator app, or type this key:\n\n    {}\n", enrollment.key);
     println!("Don't photograph or screenshot it: anyone with this key can generate your codes.");
     let stdin = std::io::stdin();

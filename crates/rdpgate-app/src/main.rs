@@ -7,9 +7,10 @@
 use eframe::egui::{self, RichText, TextEdit};
 use ed25519_dalek::SigningKey;
 use rdpgate_client::settings::{COLORS, Choice, Display, SCALES};
-use rdpgate_client::{self as client, FollowEvent, Grant, Identity, RdpCheck, RdpSettings, winpass};
+use rdpgate_client::gateway::THIS_PC;
+use rdpgate_client::{self as client, FollowEvent, Grant, Identity, Joined, RdpCheck, RdpSettings, winpass};
 use rdpgate_core::update::{Available, Component};
-use rdpgate_ui::{self as theme, MUTED, Tone, muted, primary, primary_wide};
+use rdpgate_ui::{self as theme, MUTED, Qr, Tone, muted, primary, primary_wide};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,6 +53,8 @@ const STEPS: [&str; 3] = ["Create key", "Enroll", "Connect"];
 enum Screen {
     Setup,
     Enroll(Identity),
+    /// Joined with an invite: the codes that came with it, shown once.
+    Codes(Joined, Option<Qr>),
     Main,
 }
 
@@ -63,6 +66,15 @@ struct Session {
     launched: bool,
     /// Auto mode, while it is following this computer's address.
     follower: Option<Follower>,
+    /// Other computers opened through the server too. Dropping one closes it.
+    also: Vec<Grant>,
+}
+
+impl Session {
+    /// Remote Desktop is running through this program right now.
+    fn carries(&self) -> bool {
+        std::iter::once(&self.grant).chain(&self.also).filter_map(|g| g.through.as_ref()).any(|g| g.in_use())
+    }
 }
 
 /// Auto mode, in a thread of its own so it keeps following this computer's
@@ -105,7 +117,12 @@ fn launch(dir: &std::path::Path, cfg: &client::ClientConfig, grant: Grant, key: 
     if open {
         client::launch_rdp(&rdp_file)?;
     }
-    Ok(Box::new(Session { grant, key, check, launched: open, follower: None }))
+    Ok(Box::new(Session { grant, key, check, launched: open, follower: None, also: vec![] }))
+}
+
+/// A computer's name as people know it.
+fn computer_name(name: &str) -> &str {
+    if name == THIS_PC { "The server itself" } else { name }
 }
 
 /// Self-update progress, shown as a banner.
@@ -141,6 +158,11 @@ enum Done {
     Created(Result<Identity, String>),
     SignedIn(Result<Box<Session>, String>),
     Locked(Result<String, String>),
+    Joined(Result<Joined, String>),
+    /// The server said how this computer's user can sign in.
+    Asked(Result<client::Profile, String>),
+    /// Another computer was opened in the same session.
+    Also(Result<Grant, String>),
 }
 
 struct GateApp {
@@ -153,6 +175,9 @@ struct GateApp {
     pass2: Zeroizing<String>,
     // server card
     card_text: String,
+    /// Joining with an invite instead of a server card.
+    invite: String,
+    has_invite: bool,
     // sign-in form
     passphrase: Zeroizing<String>,
     code: String,
@@ -174,6 +199,11 @@ struct GateApp {
     /// A Windows password is saved in the system's credential store.
     win_saved: bool,
     session: Option<Session>,
+    /// Waiting for a sign-in in the browser; set it to stop waiting.
+    in_browser: Option<Arc<AtomicBool>>,
+    /// Asking before closing the window would cut Remote Desktop off.
+    closing: bool,
+    quit: bool,
     busy: Option<&'static str>,
     status: Option<(bool, String)>,
     rx: Option<Receiver<Done>>,
@@ -245,9 +275,14 @@ impl GateApp {
             pass1: Default::default(),
             pass2: Default::default(),
             card_text: String::new(),
+            invite: String::new(),
+            has_invite: false,
             passphrase: Default::default(),
             code: String::new(),
             session: None,
+            in_browser: None,
+            closing: false,
+            quit: false,
             busy: None,
             status: None,
             rx: None,
@@ -400,7 +435,11 @@ impl GateApp {
     /// What auto mode found since the last frame.
     fn poll_follow(&mut self) {
         let Some(s) = self.session.as_mut() else { return };
-        let Some(Ok(ev)) = s.follower.as_ref().map(|f| f.rx.try_recv()) else { return };
+        let ev = match &s.follower {
+            Some(f) => f.rx.try_recv().ok(),
+            None => s.grant.through.as_ref().filter(|g| g.ended() && !s.carries()).map(|_| FollowEvent::Closed),
+        };
+        let Some(ev) = ev else { return };
         match ev {
             FollowEvent::Moved { grant, check, .. } => {
                 self.status = Some((true, format!("This computer's address changed. Access moved to {} automatically.", grant.ip)));
@@ -426,7 +465,52 @@ impl GateApp {
         let Ok(done) = rx.try_recv() else { return };
         self.rx = None;
         self.busy = None;
+        self.in_browser = None;
         match done {
+            Done::Joined(Ok(j)) => {
+                self.invite.clear();
+                self.has_invite = false;
+                self.pass1 = Default::default();
+                self.pass2 = Default::default();
+                self.passphrase = Default::default();
+                self.win_user = client::load_config(&self.dir).ok().and_then(|c| c.rdp_username).unwrap_or_default();
+                self.status = Some((true, format!("Joined as {}.", j.profile.user)));
+                self.screen = match &j.otpauth {
+                    Some(uri) => {
+                        let qr = Qr::new(uri).ok();
+                        Screen::Codes(j, qr)
+                    }
+                    None => Screen::Main,
+                };
+            }
+            Done::Joined(Err(e)) => {
+                // The key may have been made before the server was asked:
+                // only the invite is left to do then.
+                if matches!(self.screen, Screen::Setup)
+                    && let Ok(id) = client::identity(&self.dir)
+                {
+                    self.passphrase = std::mem::take(&mut self.pass1);
+                    self.pass2 = Default::default();
+                    self.screen = Screen::Enroll(id);
+                }
+                self.status = Some((false, e));
+            }
+            Done::Asked(Ok(p)) => {
+                let services: Vec<&str> = p.services().map(|m| m.name.as_str()).collect();
+                if services.is_empty() {
+                    self.status = Some((true, "Only 6-digit codes are set up for you. The person who runs the server can add Google, Microsoft and others.".into()));
+                }
+            }
+            Done::Also(Ok(g)) => {
+                self.status = Some((true, format!("Opening {}.", g.other_computer().unwrap_or("the server"))));
+                if let Some(s) = &mut self.session {
+                    // One of each; opening it again reuses the way there.
+                    if !s.also.iter().any(|a| a.other_computer() == g.other_computer()) {
+                        s.also.push(g);
+                    }
+                }
+            }
+            Done::Asked(Err(e)) | Done::Also(Err(e)) => self.status = Some((false, e)),
             Done::Created(Ok(id)) => {
                 self.win_user = self.username.trim().to_string();
                 self.pass1 = Default::default();
@@ -435,6 +519,10 @@ impl GateApp {
             }
             Done::SignedIn(Ok(s)) => {
                 let msg = match (&s.check, s.launched) {
+                    _ if s.grant.through.is_some() => match s.grant.other_computer() {
+                        Some(name) => format!("Signed in. {name} is reached through your server."),
+                        None => "Signed in. Remote Desktop goes through your server.".into(),
+                    },
                     (RdpCheck::Verified, true) => format!("Access open for {}. Remote Desktop verified and opening…", s.grant.ip),
                     (RdpCheck::Verified, false) => format!("Access open for {}. Remote Desktop verified: connect whenever you like.", s.grant.ip),
                     (RdpCheck::Unchecked(why), _) => {
@@ -479,6 +567,10 @@ impl GateApp {
             "Set up this computer",
             Some("RDP Gate creates a private key for this computer. You enroll it on the server once; after that this computer can sign in."),
             |ui| {
+                ui.checkbox(&mut self.has_invite, "I have an invite");
+                if self.has_invite {
+                    self.invite_box(ui);
+                }
                 ui.add_space(4.0);
                 theme::field_label(ui, "This computer");
                 ui.add(TextEdit::singleline(&mut self.device).hint_text("macbook").desired_width(f32::INFINITY));
@@ -496,9 +588,24 @@ impl GateApp {
                 ui.add_space(2.0);
                 ui.label(muted("The passphrase encrypts the key on this computer. It is never sent anywhere and cannot be recovered.").small());
                 ui.add_space(8.0);
-                if primary_wide(ui, self.busy.is_none(), "Create device key").clicked() {
+                let label = if self.has_invite { "Join" } else { "Create device key" };
+                if primary_wide(ui, self.busy.is_none(), label).clicked() {
                     if *self.pass1 != *self.pass2 {
                         self.status = Some((false, "The passphrases don't match.".into()));
+                    } else if self.has_invite {
+                        let (dir, pass, device) = (self.dir.clone(), self.pass1.clone(), self.device.trim().to_string());
+                        let user = Some(self.username.trim().to_string()).filter(|u| !u.is_empty());
+                        let invite = self.invite.clone();
+                        let ctx = ui.ctx().clone();
+                        self.run(&ctx, "Joining…", move || {
+                            Done::Joined((|| {
+                                // Before making a key for it.
+                                rdpgate_core::wire::Invite::decode(&invite)?;
+                                client::create_device(&dir, &device, user, &pass, false)?;
+                                let key = client::unlock(&dir, &pass)?;
+                                rt()?.block_on(client::join(&dir, &key, &invite))
+                            })())
+                        });
                     } else {
                         let (dir, pass, device) = (self.dir.clone(), self.pass1.clone(), self.device.trim().to_string());
                         let user = Some(self.username.trim().to_string());
@@ -508,6 +615,61 @@ impl GateApp {
                 }
             },
         );
+    }
+
+    fn invite_box(&mut self, ui: &mut egui::Ui) {
+        ui.add(
+            TextEdit::multiline(&mut self.invite)
+                .hint_text("rdpgate-invite:…")
+                .font(egui::TextStyle::Monospace)
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .margin(egui::Margin::symmetric(10, 8)),
+        );
+    }
+
+    /// Joining a server with an invite, for a computer that has its key.
+    fn invite_ui(&mut self, ui: &mut egui::Ui) {
+        self.invite_box(ui);
+        theme::field_label(ui, "This computer");
+        ui.add(TextEdit::singleline(&mut self.device).desired_width(f32::INFINITY));
+        theme::field_label(ui, "Passphrase");
+        ui.add(TextEdit::singleline(&mut *self.passphrase).password(true).desired_width(f32::INFINITY));
+        ui.add_space(4.0);
+        let ready = self.busy.is_none() && !self.invite.trim().is_empty() && !self.passphrase.is_empty();
+        if ui.add_enabled(ready, primary("Join")).clicked() {
+            let (dir, pass, device, invite) = (self.dir.clone(), self.passphrase.clone(), self.device.trim().to_string(), self.invite.clone());
+            let ctx = ui.ctx().clone();
+            self.run(&ctx, "Joining…", move || {
+                Done::Joined((|| {
+                    rdpgate_core::wire::Invite::decode(&invite)?;
+                    let key = client::unlock(&dir, &pass)?;
+                    client::rename_device(&dir, &device)?;
+                    rt()?.block_on(client::join(&dir, &key, &invite))
+                })())
+            });
+        }
+    }
+
+    /// The 6-digit codes that came with an invite. Returns true when done.
+    fn codes_ui(&mut self, ui: &mut egui::Ui, joined: &Joined, qr: Option<&Qr>) -> bool {
+        theme::titled_card(
+            ui,
+            "Your 6-digit codes",
+            Some("Scan this with an authenticator app on your phone (Google or Microsoft Authenticator, 1Password, …). Signing in needs a code from it."),
+            |ui| {
+                if let Some(qr) = qr {
+                    theme::draw_qr(ui, qr, 4.0);
+                }
+                if let Some(key) = joined.code_key() {
+                    ui.label(muted("Or type this key into the app instead:"));
+                    ui.label(RichText::new(key).monospace());
+                }
+                ui.label(RichText::new("It isn't shown again, and anyone who has it can make your codes.").small().color(theme::WARN));
+                ui.add_space(6.0);
+                primary_wide(ui, true, "I've added it").clicked()
+            },
+        )
     }
 
     /// Paste box for the server card. Returns true once a valid card is saved.
@@ -536,6 +698,11 @@ impl GateApp {
     fn enroll_ui(&mut self, ui: &mut egui::Ui, id: &Identity) {
         theme::steps(ui, &STEPS, 1);
         ui.add_space(12.0);
+        ui.checkbox(&mut self.has_invite, "I have an invite");
+        if self.has_invite {
+            theme::titled_card(ui, "Join with an invite", None, |ui| self.invite_ui(ui));
+            return;
+        }
         theme::titled_card(
             ui,
             "1  Add this computer on the server",
@@ -574,6 +741,11 @@ impl GateApp {
             Err(_) => {
                 theme::steps(ui, &STEPS, 1);
                 ui.add_space(12.0);
+                ui.checkbox(&mut self.has_invite, "I have an invite");
+                if self.has_invite {
+                    theme::titled_card(ui, "Join with an invite", None, |ui| self.invite_ui(ui));
+                    return;
+                }
                 theme::titled_card(
                     ui,
                     "Paste the server card",
@@ -587,7 +759,17 @@ impl GateApp {
         if let Some(s) = &self.session {
             let (grant, key) = (s.grant.clone(), s.key.clone());
             let verified = s.check == RdpCheck::Verified;
-            let following = s.follower.is_some();
+            let through = s.grant.through.is_some();
+            let following = s.follower.is_some() && !through;
+            let to = computer_name(s.grant.other_computer().unwrap_or(THIS_PC)).to_string();
+            // Every other computer of theirs, one click away.
+            let others: Vec<String> = match &cfg.profile {
+                Some(p) if through => {
+                    let open = s.grant.other_computer().unwrap_or(THIS_PC);
+                    p.computers.iter().filter(|c| *c != open).cloned().collect()
+                }
+                _ => vec![],
+            };
             let (ip, left, held) = (s.grant.ip.to_string(), client::minutes_left(s.grant.expires), s.grant.while_connected());
             theme::card(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -600,8 +782,14 @@ impl GateApp {
                     }
                 });
                 ui.add_space(6.0);
-                ui.label(muted("Remote Desktop is open for"));
-                ui.label(RichText::new(&ip).monospace().size(26.0).strong().color(theme::TEXT));
+                if through {
+                    ui.label(muted("Connected through your server to"));
+                    ui.label(RichText::new(&to).size(22.0).strong().color(theme::TEXT));
+                    ui.label(muted("Keep RDP Gate open: Remote Desktop runs through it."));
+                } else {
+                    ui.label(muted("Remote Desktop is open for"));
+                    ui.label(RichText::new(&ip).monospace().size(26.0).strong().color(theme::TEXT));
+                }
                 ui.label(muted(format!("Start Remote Desktop within {left}. {held}")));
                 if following {
                     ui.label(muted(
@@ -627,21 +815,34 @@ impl GateApp {
                         });
                     }
                     if ui.add_enabled(self.busy.is_none(), egui::Button::new("Close access now").min_size(egui::vec2(0.0, 36.0))).clicked() {
-                        let (dir, cfg) = (self.dir.clone(), cfg.clone());
+                        let (dir, cfg, grant) = (self.dir.clone(), cfg.clone(), grant.clone());
                         let ctx = ui.ctx().clone();
                         self.run(&ctx, "Closing…", move || {
-                            Done::Locked(rt().and_then(|rt| rt.block_on(client::lock(&dir, &cfg, &key))))
+                            Done::Locked(rt().and_then(|rt| rt.block_on(client::lock_grant(&dir, &cfg, &key, &grant))))
                         });
                     }
                 });
+                if !others.is_empty() {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(muted("Also open"));
+                        for name in others {
+                            if ui.add_enabled(self.busy.is_none(), egui::Button::new(computer_name(&name))).clicked() {
+                                self.open_also(ui.ctx(), &cfg, &grant, name);
+                            }
+                        }
+                    });
+                }
             });
             ui.add_space(10.0);
-            theme::notice(
-                ui,
-                Tone::Warn,
-                "Anyone who shares your public IP (same Wi-Fi or mobile carrier) can reach the Windows login screen until access closes. They still need your Windows password.",
-                false,
-            );
+            if !through {
+                theme::notice(
+                    ui,
+                    Tone::Warn,
+                    "Anyone who shares your public IP (same Wi-Fi or mobile carrier) can reach the Windows login screen until access closes. They still need your Windows password.",
+                    false,
+                );
+            }
             self.connection_ui(ui);
             return;
         }
@@ -658,7 +859,7 @@ impl GateApp {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.label(RichText::new("Connect to Remote Desktop").strong().size(16.0).color(theme::TEXT));
-                        ui.label(muted(format!("{}  →  server {server}", cfg.device)).small());
+                        ui.label(muted(format!("{}  ·  server {server}", cfg.device)).small());
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         theme::pill(ui, Tone::Info, "Signed in");
@@ -669,6 +870,7 @@ impl GateApp {
                     "You're signed in on this computer: no passphrase or code until its hardware changes. \
                      RDP Gate opens access for its IP address when it starts, and moves it when that address changes.",
                 ));
+                self.computer_ui(ui, &cfg);
                 ui.add_space(8.0);
                 let go = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if (primary_wide(ui, self.busy.is_none(), "Connect").clicked() || go) && self.busy.is_none() {
@@ -676,7 +878,7 @@ impl GateApp {
                     self.connect(&ctx, &cfg, "Finding your server and connecting…", true);
                 }
                 ui.add_space(2.0);
-                if ui.add(egui::Button::new(muted("Sign in with passphrase and code instead").small()).frame(false)).clicked() {
+                if ui.add(egui::Button::new(muted("Sign in another way instead").small()).frame(false)).clicked() {
                     self.use_code = true;
                 }
             });
@@ -689,23 +891,29 @@ impl GateApp {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(RichText::new("Sign in to Remote Desktop").strong().size(16.0).color(theme::TEXT));
-                    ui.label(muted(format!("{}  →  server {server}", cfg.device)).small());
+                    ui.label(muted(format!("{}  ·  server {server}", cfg.device)).small());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     theme::pill(ui, Tone::Neutral, "Closed");
                 });
             });
             ui.add_space(10.0);
+            self.computer_ui(ui, &cfg);
             theme::field_label(ui, "Passphrase");
             ui.add(TextEdit::singleline(&mut *self.passphrase).password(true).desired_width(f32::INFINITY));
-            theme::field_label(ui, "6-digit code");
-            ui.add(
-                TextEdit::singleline(&mut self.code)
-                    .char_limit(6)
-                    .hint_text("from your authenticator app")
-                    .font(egui::FontId::monospace(18.0))
-                    .desired_width(f32::INFINITY),
-            );
+            // Codes too while the server hasn't said, and with nothing else.
+            let services: Vec<_> = cfg.profile.iter().flat_map(|p| p.services()).cloned().collect();
+            let codes = services.is_empty() || cfg.profile.as_ref().is_some_and(|p| p.has_codes());
+            if codes {
+                theme::field_label(ui, "6-digit code");
+                ui.add(
+                    TextEdit::singleline(&mut self.code)
+                        .char_limit(6)
+                        .hint_text("from your authenticator app")
+                        .font(egui::FontId::monospace(18.0))
+                        .desired_width(f32::INFINITY),
+                );
+            }
             ui.add_space(4.0);
             if client::trust::supported()
                 && ui
@@ -724,8 +932,8 @@ impl GateApp {
                 self.remembered = client::trust::is_remembered(&self.dir);
             }
             ui.add_space(8.0);
-            let submit = ui.input(|i| i.key_pressed(egui::Key::Enter)) && self.code.len() == 6;
-            if (primary_wide(ui, self.busy.is_none(), "Sign in and open Remote Desktop").clicked() || submit) && self.busy.is_none() {
+            let submit = codes && ui.input(|i| i.key_pressed(egui::Key::Enter)) && self.code.len() == 6;
+            if ((codes && primary_wide(ui, self.busy.is_none(), "Sign in and open Remote Desktop").clicked()) || submit) && self.busy.is_none() {
                 let (dir, pass, code) = (self.dir.clone(), self.passphrase.clone(), self.code.trim().to_string());
                 let (ctx, cfg) = (ui.ctx().clone(), client::ClientConfig { keep_signed_in: self.keep_signed_in, ..cfg.clone() });
                 self.run(&ctx, "Finding your server and signing in…", move || {
@@ -737,11 +945,82 @@ impl GateApp {
                     Done::SignedIn(result)
                 });
             }
+            for m in &services {
+                ui.add_space(4.0);
+                let button = egui::Button::new(RichText::new(format!("Sign in with {}", m.name)).strong()).min_size(egui::vec2(ui.available_width(), 38.0));
+                let ready = self.busy.is_none() && !self.passphrase.is_empty();
+                if ui.add_enabled(ready, button).on_disabled_hover_text("Type your passphrase first: it unlocks this computer's key.").clicked() {
+                    self.sign_in_with(ui.ctx(), &cfg, m.id.clone());
+                }
+            }
+            if services.is_empty()
+                && ui
+                    .add_enabled(!self.passphrase.is_empty() && self.busy.is_none(), egui::Button::new(muted("Other ways to sign in").small()).frame(false))
+                    .on_hover_text("Asks the server whether you can sign in with Google, Microsoft or another account.")
+                    .on_disabled_hover_text("Type your passphrase first.")
+                    .clicked()
+            {
+                let (dir, cfg, pass) = (self.dir.clone(), cfg.clone(), self.passphrase.clone());
+                let ctx = ui.ctx().clone();
+                self.run(&ctx, "Asking your server…", move || {
+                    Done::Asked(client::unlock(&dir, &pass).and_then(|key| rt()?.block_on(client::info(&dir, &cfg, &key))))
+                });
+            }
             if self.remembered && ui.add(egui::Button::new(muted("Back to one-click Connect").small()).frame(false)).clicked() {
                 self.use_code = false;
             }
         });
         self.details_ui(ui, &cfg);
+    }
+
+    /// Signs in with an account at a service, in the browser.
+    fn sign_in_with(&mut self, ctx: &egui::Context, cfg: &client::ClientConfig, service: String) {
+        let (dir, pass) = (self.dir.clone(), self.passphrase.clone());
+        let cfg = client::ClientConfig { keep_signed_in: self.keep_signed_in, ..cfg.clone() };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        self.run(ctx, "Finish signing in in your browser…", move || {
+            Done::SignedIn((|| {
+                let key = client::unlock(&dir, &pass)?;
+                let grant = rt()?.block_on(client::sign_in_with(&dir, &cfg, &key, &service, client::browser::open, &flag))?;
+                launch(&dir, &cfg, grant, key, true)
+            })())
+        });
+        self.in_browser = Some(cancel);
+    }
+
+    /// Opens another computer behind the server in the same session.
+    fn open_also(&mut self, ctx: &egui::Context, cfg: &client::ClientConfig, grant: &Grant, name: String) {
+        // Opened before: its way there is still up.
+        let known = self.session.iter().flat_map(|s| &s.also).find(|g| g.other_computer().unwrap_or(THIS_PC) == name).cloned();
+        let (dir, cfg, grant) = (self.dir.clone(), cfg.clone(), grant.clone());
+        let job = move || {
+            let grant = match known {
+                Some(g) => g,
+                None => grant.to_computer(&name)?,
+            };
+            rt()?.block_on(client::verify_rdp(&grant))?;
+            client::launch_rdp(&client::write_rdp_file(&dir, &cfg, &grant)?)?;
+            Ok(grant)
+        };
+        self.run(ctx, "Opening…", move || Done::Also(job()));
+    }
+
+    /// Which computer to connect to, for people who may use several.
+    fn computer_ui(&mut self, ui: &mut egui::Ui, cfg: &client::ClientConfig) {
+        let Some(p) = cfg.profile.as_ref().filter(|p| p.computers.len() > 1) else { return };
+        theme::field_label(ui, "Computer");
+        let mut chosen = cfg.target().to_string();
+        egui::ComboBox::from_id_salt("computer").selected_text(computer_name(&chosen)).width(ui.available_width()).show_ui(ui, |ui| {
+            for c in &p.computers {
+                ui.selectable_value(&mut chosen, c.clone(), computer_name(c));
+            }
+        });
+        if chosen != cfg.target()
+            && let Err(e) = client::set_route(&self.dir, Some(&chosen), cfg.through_server)
+        {
+            self.status = Some((false, e));
+        }
     }
 
     /// "Remote Desktop settings": the Windows sign-in and the options written
@@ -930,6 +1209,20 @@ impl GateApp {
                     }
                 }
                 ui.separator();
+                let mut through = cfg.through_server;
+                if ui
+                    .checkbox(&mut through, "Always go through the server")
+                    .on_hover_text(
+                        "Remote Desktop then runs inside RDP Gate's own connection instead of an opening in the server's firewall. \
+                         Nobody else on your network can reach the Windows sign-in, and it works where the Remote Desktop port is \
+                         blocked. RDP Gate must stay open meanwhile.",
+                    )
+                    .changed()
+                    && let Err(e) = client::set_route(&self.dir, cfg.computer.as_deref(), through)
+                {
+                    self.status = Some((false, e));
+                }
+                ui.separator();
                 let mut auto = cfg.auto_update;
                 if ui.checkbox(&mut auto, "Update automatically (signed updates only)").changed() {
                     let _ = client::set_auto_update(&self.dir, auto);
@@ -941,11 +1234,44 @@ impl GateApp {
         });
     }
 
+    /// Closing the window ends Remote Desktop when it runs through here, so
+    /// ask first. Checked often enough to notice when a session ends too.
+    fn closing_ui(&mut self, ctx: &egui::Context) {
+        let Some(s) = self.session.as_ref().filter(|s| s.grant.through.is_some()) else {
+            self.closing = false;
+            return;
+        };
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit && s.carries() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.closing = true;
+        }
+        if !self.closing {
+            return;
+        }
+        egui::Modal::new(egui::Id::unique("closing")).show(ctx, |ui| {
+            ui.set_max_width(360.0);
+            ui.heading("Disconnect Remote Desktop?");
+            ui.label("It runs through RDP Gate, so closing this window ends the connection. Your programs there stay open.");
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.add(primary("Disconnect and close")).clicked() {
+                    self.quit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if ui.button("Keep open").clicked() {
+                    self.closing = false;
+                }
+            });
+        });
+    }
+
     /// What the top bar says about this computer.
     fn state_pill(&self) -> (Tone, &'static str) {
         match self.screen {
             Screen::Setup => (Tone::Neutral, "Not set up"),
             Screen::Enroll(_) => (Tone::Warn, "Enrolling"),
+            Screen::Codes(..) => (Tone::Good, "Joined"),
             Screen::Main if self.session.is_some() => (Tone::Good, "Access open"),
             Screen::Main => (Tone::Info, "Ready"),
         }
@@ -958,6 +1284,7 @@ impl eframe::App for GateApp {
         self.poll(&ctx);
         self.poll_follow();
         self.poll_update(&ctx, matches!(self.screen, Screen::Main));
+        self.closing_ui(&ctx);
         let bar = egui::Frame::new().fill(theme::BAR).inner_margin(egui::Margin::symmetric(16, 10));
         egui::Panel::top("brand").frame(bar).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -981,6 +1308,14 @@ impl eframe::App for GateApp {
                         let id = id.clone();
                         self.enroll_ui(ui, &id);
                     }
+                    Screen::Codes(..) => {
+                        // Taken out for the call, and put back unless it's done.
+                        if let Screen::Codes(j, qr) = std::mem::replace(&mut self.screen, Screen::Main)
+                            && !self.codes_ui(ui, &j, qr.as_ref())
+                        {
+                            self.screen = Screen::Codes(j, qr);
+                        }
+                    }
                     Screen::Main => self.main_ui(ui),
                 }
                 ui.add_space(12.0);
@@ -988,6 +1323,11 @@ impl eframe::App for GateApp {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(label);
+                        if let Some(cancel) = &self.in_browser
+                            && ui.button("Cancel").clicked()
+                        {
+                            cancel.store(true, Ordering::SeqCst);
+                        }
                     });
                 }
                 if let Some((ok, msg)) = &self.status
